@@ -1,0 +1,40 @@
+#version 450
+// Each workgroup evaluates one 8x8 block. One lane per source pixel.
+layout(local_size_x=64) in;
+layout(set=0, binding=0, std430) buffer Storage { uint data[]; };
+layout(push_constant) uniform Params { int width, height, radius; };
+shared uint cost[64];
+
+void main() {
+    int lane=int(gl_LocalInvocationIndex);
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*8;
+    ivec2 extent=min(ivec2(8),ivec2(width,height)-origin);
+    ivec2 local=ivec2(lane%8,lane/8);
+    ivec2 p=origin+local;
+    int src=p.y*width+p.x;
+    int n=width*height;
+    bool valid=all(lessThan(local,extent));
+    uint a=valid ? data[src] : 0u;
+    uint best=0xffffffffu;
+    ivec2 mv=ivec2(0);
+    for(int y=max(-radius,-origin.y);y<=min(radius,height-origin.y-extent.y);++y)
+    for(int x=max(-radius,-origin.x);x<=min(radius,width-origin.x-extent.x);++x) {
+        cost[lane]=valid ? uint(abs(int(a)-int(data[n+src+y*width+x]))) : 0u;
+        barrier();
+        for (int count=32;count>0;count/=2) {
+            if(lane<count) cost[lane]+=cost[lane+count];
+            barrier();
+        }
+        if(lane==0 && (cost[0]<best || (cost[0]==best && x*x+y*y<mv.x*mv.x+mv.y*mv.y))) {
+            best=cost[0];
+            mv=ivec2(x,y);
+        }
+        barrier();
+    }
+    if(lane==0) {
+        int outPos=2*n+3*int(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x);
+        data[outPos]=uint(mv.x);
+        data[outPos+1]=uint(mv.y);
+        data[outPos+2]=best;
+    }
+}

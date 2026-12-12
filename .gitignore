@@ -1,0 +1,11 @@
+/build*/
+/out/
+.vs/
+.idea/
+CMakeUserPresets.json
+*.spv
+*.nv12
+*.yuv
+*.exe
+*.pdb
+*.log
