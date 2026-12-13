@@ -1,8 +1,60 @@
 #include "polaris/flow.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 namespace polaris {
 namespace {
+bool divOcclusionEnabled() {
+#ifdef _MSC_VER
+    char buffer[8]{};
+    size_t required = 0;
+    return getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_DIVOCC") == 0 &&
+           required && std::atoi(buffer) != 0;
+#else
+    const char *env = std::getenv("POLARISFLOW_EXP_DIVOCC");
+    return env && std::atoi(env) != 0;
+#endif
+}
+
+float occlusionMl() {
+    float value = 100.0f;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_OCCML") == 0 && required)
+        value = float(std::atof(buffer));
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_OCCML"))
+        value = float(std::atof(env));
+#endif
+    return value > 0.0f ? value : 100.0f;
+}
+
+// MVU MakeVectorOcclusionMask on our block grid: a block is occluded when its
+// vector converges towards its right/bottom neighbour. occl * 80/(ml*step*pel)
+// saturates the 0..1 mask, matching ByteOccMask's occnorm scaling.
+std::vector<float> divergenceOcclusion(const Field &field, int cols, int rows, int stride,
+                                       int pel, float ml) {
+    std::vector<float> occ(std::size_t(cols) * rows, 0.0f);
+    const float norm = 80.0f / (ml * float(stride) * float(pel));
+    for (int j = 0; j < rows; ++j)
+        for (int i = 0; i < cols; ++i) {
+            float worst = 0.0f;
+            if (i + 1 < cols) {
+                const int delta = field[j * cols + i].x - field[j * cols + i + 1].x;
+                if (delta > 0)
+                    worst = std::max(worst, float(delta) * norm);
+            }
+            if (j + 1 < rows) {
+                const int delta = field[j * cols + i].y - field[(j + 1) * cols + i].y;
+                if (delta > 0)
+                    worst = std::max(worst, float(delta) * norm);
+            }
+            occ[std::size_t(j) * cols + i] = std::min(1.0f, worst);
+        }
+    return occ;
+}
+
 struct Cell {
     float x = 0, y = 0, weight = 0;
 };
@@ -46,8 +98,17 @@ Frame Pair::synthesize(double phase) const {
     const float t = float(phase);
     const int cols = grid_.columns(size_), rows = grid_.rows(size_), pitch = size_.width;
     std::vector<Cell> cells(cols * rows);
+    const bool occluded = divOcclusionEnabled();
+    const float ml = occlusionMl();
+    const std::vector<float> occForward =
+        occluded ? divergenceOcclusion(fields_.forward, cols, rows, grid_.stride, grid_.pel, ml)
+                 : std::vector<float>{};
+    const std::vector<float> occReverse =
+        occluded ? divergenceOcclusion(fields_.reverse, cols, rows, grid_.stride, grid_.pel, ml)
+                 : std::vector<float>{};
     // Project each direction to the requested time before combining it with its inverse.
-    auto project = [&](const Field &src, const Field &back, float time, float sign) {
+    auto project = [&](const Field &src, const Field &back, float time, float sign,
+                       const std::vector<float> &occ) {
         for (int j = 0; j < rows; ++j)
             for (int i = 0; i < cols; ++i) {
                 Motion m = src[j * cols + i];
@@ -66,15 +127,21 @@ Frame Pair::synthesize(double phase) const {
                 float trust = (1 - time) / (1 + cycle + error / 16);
                 visit(axis(i + time * gx, cols), axis(j + time * gy, rows), cols,
                       [&](int k, float w) {
+                          // The occluding side only dominates as this direction's
+                          // time grows; near the source frame the other side wins.
+                          const float mask =
+                              occ.empty()
+                                  ? 1.0f
+                                  : std::max(0.0f, 1.0f - occ[std::size_t(k)] * time);
                           Cell &cell = cells[k];
-                          cell.x += w * trust * sign * dx;
-                          cell.y += w * trust * sign * dy;
-                          cell.weight += w * trust;
+                          cell.x += w * trust * mask * sign * dx;
+                          cell.y += w * trust * mask * sign * dy;
+                          cell.weight += w * trust * mask;
                       });
             }
     };
-    project(fields_.forward, fields_.reverse, t, 1);
-    project(fields_.reverse, fields_.forward, 1 - t, -1);
+    project(fields_.forward, fields_.reverse, t, 1, occForward);
+    project(fields_.reverse, fields_.forward, 1 - t, -1, occReverse);
     std::vector<Projected> projected;
     projected.reserve(cells.size());
     for (const Cell &m : cells) {
