@@ -4,11 +4,14 @@
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dshow.h>
+#include <future>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -187,6 +190,8 @@ class SinkPin final : public IPin, public IMemInputPin {
     IBaseFilter *owner_ = nullptr;
     Allocator *allocator_ = nullptr;
     IPin *peer_ = nullptr;
+    HANDLE entered_ = nullptr;
+    HANDLE release_ = nullptr;
     ~SinkPin() {
         if (allocator_)
             allocator_->Release();
@@ -197,6 +202,13 @@ class SinkPin final : public IPin, public IMemInputPin {
   public:
     explicit SinkPin(Recorder *recorder) : recorder_(recorder) {}
     void setOwner(IBaseFilter *owner) { owner_ = owner; }
+    std::atomic<int> blockAt{-1};
+    std::atomic<int> rejectAt{-1};
+    std::atomic<int> receiveCalls{0};
+    void setBarrier(HANDLE entered, HANDLE release) {
+        entered_ = entered;
+        release_ = release;
+    }
 
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -288,7 +300,11 @@ class SinkPin final : public IPin, public IMemInputPin {
         recorder_->eos = true;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE BeginFlush() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE BeginFlush() override {
+        if (release_)
+            SetEvent(release_);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE EndFlush() override { return S_OK; }
     HRESULT STDMETHODCALLTYPE NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override {
         return S_OK;
@@ -310,6 +326,13 @@ class SinkPin final : public IPin, public IMemInputPin {
     HRESULT STDMETHODCALLTYPE Receive(IMediaSample *sample) override {
         if (!sample)
             return E_POINTER;
+        const int call = receiveCalls.fetch_add(1);
+        if (entered_ && call == blockAt.load()) {
+            SetEvent(entered_);
+            WaitForSingleObject(release_, 5000);
+        }
+        if (call == rejectAt.load())
+            return S_FALSE;
         Record record;
         sample->GetTime(&record.start, &record.stop);
         BYTE *data = nullptr;
@@ -459,6 +482,7 @@ class SinkFilter final : public IBaseFilter {
     explicit SinkFilter(Recorder *recorder) : pin_(new SinkPin(recorder)) {
         pin_->setOwner(this);
     }
+    SinkPin *pin() { return pin_; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
         if (!out)
             return E_POINTER;
@@ -942,6 +966,145 @@ void segmentSwitch() {
     require(zero.records[zeroBoundary].start == 0,
             "segment start without matching sample PTS is recorded as-is");
 }
+
+struct Harness {
+    Recorder recorder;
+    IGraphBuilder *graph = nullptr;
+    IBaseFilter *filter = nullptr;
+    SinkFilter *sink = nullptr;
+    SinkPin *pin = nullptr;
+    IPin *input = nullptr, *output = nullptr, *sinkPin = nullptr;
+    IMemInputPin *memory = nullptr;
+    UpstreamPin upstream;
+
+    Harness() {
+        check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
+                               reinterpret_cast<void **>(&graph)),
+              "harness graph");
+        check(pfvr::createFilter(IID_IBaseFilter, reinterpret_cast<void **>(&filter)),
+              "harness filter");
+        sink = new SinkFilter(&recorder);
+        pin = sink->pin();
+        check(graph->AddFilter(filter, L"frc"), "add harness filter");
+        check(graph->AddFilter(sink, L"sink"), "add harness sink");
+        VIDEOINFOHEADER header{};
+        AM_MEDIA_TYPE type = mediaType(header);
+        check(filter->FindPin(L"Output", &output), "harness output pin");
+        check(filter->FindPin(L"Input", &input), "harness input pin");
+        check(sink->FindPin(L"In", &sinkPin), "harness sink pin");
+        check(graph->ConnectDirect(output, sinkPin, &type), "connect harness sink");
+        check(input->Connect(&upstream, &type), "connect harness upstream");
+        check(input->QueryInterface(IID_IMemInputPin, reinterpret_cast<void **>(&memory)),
+              "harness allocator interface");
+    }
+    ~Harness() {
+        if (memory)
+            memory->Release();
+        if (input)
+            input->Release();
+        if (output)
+            output->Release();
+        if (sinkPin)
+            sinkPin->Release();
+        if (filter)
+            filter->Release();
+        // The graph owns the sink filter; releasing it here would drop its ref.
+        if (graph)
+            graph->Release();
+    }
+    HRESULT push(Byte value, REFERENCE_TIME start) {
+        auto *sample = new Sample;
+        sample->buffer = flatFrame(value);
+        sample->actual = long(sample->buffer.size());
+        sample->start = start;
+        sample->stop = start + 416667;
+        const HRESULT hr = memory->Receive(sample);
+        sample->Release();
+        return hr;
+    }
+    pfvr::FrcCounters counters() {
+        pfvr::FrcCounters out{};
+        pfvr::IFrcStatus *status = nullptr;
+        if (SUCCEEDED(filter->QueryInterface(pfvr::frcStatusId,
+                                             reinterpret_cast<void **>(&status)))) {
+            status->Read(&out);
+            status->Release();
+        }
+        return out;
+    }
+};
+
+// A sink blocked inside Receive must not deadlock BeginFlush, and no stale
+// frame may follow the flush into the next segment.
+void flushDuringDelivery() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness harness;
+    HANDLE entered = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE release = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    harness.pin->setBarrier(entered, release);
+    harness.pin->blockAt = 1;
+    std::atomic<bool> workerDone{false};
+    std::thread worker([&] {
+        for (int i = 0; i < 4; ++i) {
+            if (harness.push(64, REFERENCE_TIME(i) * 416667) != S_OK)
+                break;
+        }
+        workerDone = true;
+    });
+    require(WaitForSingleObject(entered, 3000) == WAIT_OBJECT_0, "sink blocks in Receive");
+    require(!workerDone.load(), "stream thread is blocked with the sink");
+    auto flush = std::async(std::launch::async, [&] { return harness.input->BeginFlush(); });
+    const bool flushed = flush.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!flushed)
+        SetEvent(release);
+    require(flushed, "BeginFlush completes while the sink holds a sample");
+    check(flush.get(), "begin flush during delivery");
+    check(harness.input->EndFlush(), "end flush during delivery");
+    worker.join();
+    require(workerDone.load(), "stream thread recovered after the flush");
+
+    const std::size_t boundary = harness.recorder.records.size();
+    harness.pin->blockAt = -1;
+    check(harness.push(192, 40000000), "post-flush frame accepted");
+    check(harness.push(192, 40416667), "second post-flush frame accepted");
+    require(harness.recorder.records.size() > boundary, "post-flush frames delivered");
+    for (std::size_t i = boundary; i < harness.recorder.records.size(); ++i)
+        require(harness.recorder.records[i].data[0] == 192,
+                "post-flush records belong to the new segment");
+    CloseHandle(entered);
+    CloseHandle(release);
+}
+
+// The sink rejects the second delivered frame: only one success is counted,
+// further samples are refused, and a flush reopens delivery.
+void rejectionStopsSending() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness harness;
+    harness.pin->rejectAt = 1;
+    check(harness.push(64, 0), "first input accepted");
+    // This input produces two outputs: the first is accepted, the second rejected.
+    harness.push(64, 416667);
+    const auto before = harness.counters();
+    require(before.framesIn == 2, "both inputs counted before the rejection");
+    require(before.framesOut == 1, "rejection counts only the accepted frame");
+    require(harness.recorder.records.size() == 1, "rejected frame is not recorded");
+
+    harness.push(64, 833334);
+    const auto stalled = harness.counters();
+    require(stalled.framesOut == 1, "delivery stays stopped after a rejection");
+
+    check(harness.input->BeginFlush(), "flush after rejection");
+    check(harness.input->EndFlush(), "end flush after rejection");
+    harness.pin->rejectAt = -1;
+    check(harness.push(192, 40000000), "delivery resumes after the flush");
+    check(harness.push(192, 40416667), "second frame after the flush");
+    const auto after = harness.counters();
+    require(after.framesOut > 1, "successful deliveries resume after the flush");
+    require(harness.recorder.records.back().data[0] == 192,
+            "recovered frames carry the new segment pixels");
+}
 } // namespace
 
 int main() {
@@ -954,6 +1117,8 @@ int main() {
     seekOffset();
     tenBitPassthrough();
     segmentSwitch();
+    flushDuringDelivery();
+    rejectionStopsSending();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

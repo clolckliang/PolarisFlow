@@ -15,6 +15,7 @@
 #include <cstring>
 #include <dvdmedia.h>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <olectl.h>
 #include <string>
@@ -23,6 +24,8 @@
 
 namespace {
 using namespace polaris;
+
+enum class SinkResult { Delivered, Rejected, Failed, Cancelled };
 
 // Players look external filters up by pin name; "In"/"Out" is what ffdshow and
 // most transform filters use, and PotPlayer appears to expect it.
@@ -580,8 +583,8 @@ class OutputPin final : public PinBase {
         return S_FALSE;
     }
 
-    HRESULT deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end);
-    HRESULT forward(IMediaSample *sample);
+    SinkResult deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end, std::uint64_t gen);
+    SinkResult forward(IMediaSample *sample, std::uint64_t gen);
     HRESULT forwardFlush(bool begin) {
         IPin *downstream = peer();
         if (!downstream)
@@ -659,9 +662,27 @@ class Filter final : public IBaseFilter {
     HRESULT ensureInner();
     HRESULT findInnerInput();
     void forwardState(FILTER_STATE state);
-    void pace(REFERENCE_TIME media);
+    void pace(REFERENCE_TIME media, std::uint64_t gen);
     void ensureDestination();
 #endif
+    bool cancelled(std::uint64_t gen) const {
+        return flushing_.load() || generation_.load() != gen;
+    }
+    void count(SinkResult result) {
+        switch (result) {
+        case SinkResult::Delivered: ++framesOut_; break;
+        case SinkResult::Rejected:
+            ++rejected_;
+            ++dropped_;
+            stalled_ = true;
+            break;
+        case SinkResult::Failed:
+            ++failedFrames_;
+            ++dropped_;
+            break;
+        case SinkResult::Cancelled: ++cancelled_; break;
+        }
+    }
     bool enabled() const { return enabled_; }
     bool innerInGraph() const {
 #ifdef PF_RENDERER_MODE
@@ -742,7 +763,12 @@ class Filter final : public IBaseFilter {
     bool radiusLogged_ = false;
     std::unique_ptr<frc::Pipeline> pipeline_;
     bool logged_ = false;
-    bool flushing_ = false;
+    std::atomic<bool> flushing_{false};
+    std::atomic<std::uint64_t> generation_{0};
+    std::atomic<bool> stalled_{false};
+    std::mutex pipelineLock_;
+    HANDLE wake_ = nullptr;
+    std::atomic<std::uint64_t> rejected_{0}, failedFrames_{0}, cancelled_{0};
     bool enabled_ = false;
     std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
     unsigned traceId_ = 0;
@@ -1103,10 +1129,13 @@ void OutputPin::endStream() {
     }
 }
 
-HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end) {
+SinkResult OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end,
+                              std::uint64_t gen) {
+    if (owner()->cancelled(gen))
+        return SinkResult::Cancelled;
 #ifdef PF_RENDERER_MODE
     if (!owner()->innerInGraph())
-        owner()->pace(start);
+        owner()->pace(start, gen);
     {
         static std::atomic<int> sampled{0};
         if (sampled.fetch_add(1) == 0 && bytes.size() > 1024) {
@@ -1119,9 +1148,11 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
         }
     }
 #endif
+    if (owner()->cancelled(gen))
+        return SinkResult::Cancelled;
     trace().add(traceDeliver, owner()->traceId(), start, end);
     if (!allocator_ || !sink_)
-        return VFW_E_NOT_CONNECTED;
+        return SinkResult::Failed;
     IMediaSample *sample = nullptr;
     HRESULT hr = allocator_->GetBuffer(&sample, nullptr, nullptr, 0);
     if (FAILED(hr)) {
@@ -1129,7 +1160,7 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
             noteConnect(L"GetBuffer", hr);
             deliveryLogged_ = true;
         }
-        return hr;
+        return SinkResult::Failed;
     }
     BYTE *target = nullptr;
     if (SUCCEEDED(sample->GetPointer(&target)) && target && width_ > 0) {
@@ -1168,17 +1199,27 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
         }
     }
     sample->Release();
-    return hr;
+    if (hr == S_OK)
+        return SinkResult::Delivered;
+    if (hr == S_FALSE)
+        return SinkResult::Rejected;
+    return SinkResult::Failed;
 }
 
-HRESULT OutputPin::forward(IMediaSample *sample) {
+SinkResult OutputPin::forward(IMediaSample *sample, std::uint64_t gen) {
+    if (owner()->cancelled(gen))
+        return SinkResult::Cancelled;
     if (!sink_)
-        return VFW_E_NOT_CONNECTED;
+        return SinkResult::Failed;
     sample->AddRef();
     const HRESULT hr = sink_->Receive(sample);
     trace().add(traceReceive, owner()->traceId(), hr);
     sample->Release();
-    return hr;
+    if (hr == S_OK)
+        return SinkResult::Delivered;
+    if (hr == S_FALSE)
+        return SinkResult::Rejected;
+    return SinkResult::Failed;
 }
 
 // ---------------------------------------------------------------- filter
@@ -1186,6 +1227,7 @@ HRESULT OutputPin::forward(IMediaSample *sample) {
 Filter::Filter() {
     ++live;
     traceId_ = trace().nextInstance();
+    wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     char flag[8]{};
     size_t needed = 0;
     if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC") == 0 && flag[0] == '1')
@@ -1214,6 +1256,8 @@ Filter::Filter() {
 }
 
 Filter::~Filter() {
+    if (wake_)
+        CloseHandle(wake_);
     pipeline_.reset();
     freeType(accepted_);
 #ifdef PF_RENDERER_MODE
@@ -1678,8 +1722,8 @@ void Filter::forwardState(FILTER_STATE state) {
 // A renderer presents in real time. MPC-VR is not in the player's graph, so
 // nothing else blocks the decoder; without this wait the whole chain runs at
 // full speed and the video looks fast-forwarded.
-void Filter::pace(REFERENCE_TIME media) {
-    if (innerInGraph_ || !clock_ || !pacing_.load())
+void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
+    if (innerInGraph_ || !clock_ || !pacing_.load() || cancelled(gen))
         return;
     if (!hasBase_) {
         clock_->GetTime(&clockBase_);
@@ -1695,7 +1739,7 @@ void Filter::pace(REFERENCE_TIME media) {
         trace().add(tracePace, traceId_, media, due, (now - began) / 10000);
     };
     for (;;) {
-        if (!pacing_.load() || state_ != State_Running) {
+        if (!pacing_.load() || state_ != State_Running || cancelled(gen)) {
             finish();
             return;
         }
@@ -1717,7 +1761,7 @@ void Filter::pace(REFERENCE_TIME media) {
             millis = 5;
         if (millis == 0)
             millis = 1;
-        Sleep(millis);
+        WaitForSingleObject(wake_, millis);
     }
 }
 
@@ -1896,6 +1940,7 @@ void Filter::logProgress() {
 }
 
 HRESULT Filter::onSample(IMediaSample *sample) {
+    const std::uint64_t gen = generation_.load();
     if (trace().enabled()) {
         REFERENCE_TIME start = 0, stop = 0;
         const HRESULT got = sample->GetTime(&start, &stop);
@@ -1909,20 +1954,11 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         const long long packed = (sampleIndex_++) | (static_cast<long long>(flags) << 32);
         trace().add(traceSample, traceId_, packed, got, start);
     }
-    if (flushing_ || !format_.valid)
+    if (cancelled(gen) || stalled_.load() || !format_.valid)
         return S_FALSE;
 #ifdef PF_RENDERER_MODE
     ensureDestination();
 #endif
-    // After a seek the source restarts its timeline at the segment start; the
-    // pipeline always numbers slots from zero, so shift them into media time.
-    if (!baseKnown_) {
-        REFERENCE_TIME start = 0, stop = 0;
-        if (SUCCEEDED(sample->GetTime(&start, &stop))) {
-            baseTime_ = start;
-            baseKnown_ = true;
-        }
-    }
     ++framesIn_;
     if (format_.bytesPerSample > 1) {
         // 10-bit sources pass through untouched: interpolation is 8-bit only.
@@ -1930,23 +1966,17 @@ HRESULT Filter::onSample(IMediaSample *sample) {
             tenBitLogged_ = true;
             noteEvent(L"source: 10-bit passthrough (interpolation needs 8-bit)");
         }
-        const HRESULT hr = output_->forward(sample);
-        if (SUCCEEDED(hr))
-            ++framesOut_;
-        else
-            ++dropped_;
+        const SinkResult result = output_->forward(sample, gen);
+        count(result);
         logProgress();
-        return S_OK;
+        return result == SinkResult::Delivered ? S_OK : S_FALSE;
     }
     if (!enabled_) {
         // Passthrough keeps the decoder's own sample, timestamps and flags.
-        const HRESULT hr = output_->forward(sample);
-        if (SUCCEEDED(hr))
-            ++framesOut_;
-        else
-            ++dropped_;
+        const SinkResult result = output_->forward(sample, gen);
+        count(result);
         logProgress();
-        return S_OK;
+        return result == SinkResult::Delivered ? S_OK : S_FALSE;
     }
     BYTE *data = nullptr;
     if (FAILED(sample->GetPointer(&data)) || !data)
@@ -1968,44 +1998,111 @@ HRESULT Filter::onSample(IMediaSample *sample) {
                         uv + std::size_t(y) * format_.stride, w);
         source = packed_.data();
     }
-    pipeline_->push(View(source, std::size_t(format_.packed())),
-                    [&](const frc::Slot &slot, View frame) {
-                        if (FAILED(output_->deliver(frame, baseTime_ + slot.stamp,
-                                                    baseTime_ + slot.stamp + span)))
-                            ++dropped_;
-                        else
-                            ++framesOut_;
-                    });
+    std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
+    {
+        // The pipeline must not be reset while it is pushing, but delivery
+        // (pacing and Receive) has to happen outside this lock so a flush can
+        // unblock the sink without waiting for our stream thread.
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (cancelled(gen))
+            return S_FALSE;
+        if (!baseKnown_) {
+            REFERENCE_TIME start = 0, stop = 0;
+            if (SUCCEEDED(sample->GetTime(&start, &stop))) {
+                baseTime_ = start;
+                baseKnown_ = true;
+            }
+        }
+        pipeline_->push(View(source, std::size_t(format_.packed())),
+                        [&](const frc::Slot &slot, View frame) {
+                            outputs.emplace_back(baseTime_ + slot.stamp,
+                                                 Frame(frame.begin(), frame.end()));
+                        });
+    }
+    for (const auto &output : outputs) {
+        if (cancelled(gen)) {
+            ++cancelled_;
+            break;
+        }
+        const SinkResult result = output_->deliver(
+            View(output.second.data(), output.second.size()), output.first, output.first + span,
+            gen);
+        count(result);
+        if (result == SinkResult::Rejected || result == SinkResult::Failed)
+            break;
+    }
     logProgress();
-    return S_OK;
+    return cancelled(gen) ? S_FALSE : S_OK;
 }
 
 HRESULT Filter::onEndOfStream() {
     trace().add(traceEndOfStream, traceId_);
-    if (pipeline_ && enabled_ && !flushing_) {
+    const std::uint64_t gen = generation_.load();
+    if (pipeline_ && enabled_ && !cancelled(gen)) {
         const REFERENCE_TIME span = duration();
-        pipeline_->end([&](const frc::Slot &slot, View frame) {
-            if (FAILED(output_->deliver(frame, baseTime_ + slot.stamp,
-                                        baseTime_ + slot.stamp + span)))
-                ++dropped_;
-            else
-                ++framesOut_;
-        });
+        std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
+        {
+            std::lock_guard<std::mutex> lock(pipelineLock_);
+            if (cancelled(gen))
+                return S_OK;
+            pipeline_->end([&](const frc::Slot &slot, View frame) {
+                outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
+            });
+        }
+        for (const auto &output : outputs) {
+            if (cancelled(gen)) {
+                ++cancelled_;
+                break;
+            }
+            const SinkResult result = output_->deliver(
+                View(output.second.data(), output.second.size()), output.first,
+                output.first + span, gen);
+            count(result);
+            if (result == SinkResult::Rejected || result == SinkResult::Failed)
+                break;
+        }
     }
     IPin *peer = output_->peer();
     trace().flush();
-    return peer ? peer->EndOfStream() : S_OK;
+    if (cancelled(gen) || !peer)
+        return S_OK;
+    return peer->EndOfStream();
 }
 
 void Filter::onFlush(bool begin) {
     trace().add(begin ? traceBeginFlush : traceEndFlush, traceId_);
-    flushing_ = begin;
-    if (begin)
-        baseKnown_ = false;
-    if (pipeline_)
-        pipeline_->reset();
-    if (output_)
-        output_->forwardFlush(begin);
+    if (begin) {
+        // Close the entry gate, cancel the old generation and wake anything
+        // waiting in pace, then unblock the downstream sink before draining.
+        flushing_ = true;
+        ++generation_;
+        SetEvent(wake_);
+        if (output_)
+            output_->forwardFlush(true);
+        {
+            std::lock_guard<std::mutex> lock(pipelineLock_);
+            if (pipeline_)
+                pipeline_->reset();
+            baseTime_ = 0;
+            baseKnown_ = false;
+#ifdef PF_RENDERER_MODE
+            hasBase_ = false;
+            pacing_ = false;
+#endif
+        }
+    } else {
+        {
+            std::lock_guard<std::mutex> lock(pipelineLock_);
+            if (pipeline_)
+                pipeline_->reset();
+            baseTime_ = 0;
+            baseKnown_ = false;
+        }
+        if (output_)
+            output_->forwardFlush(false);
+        stalled_ = false;
+        flushing_ = false;
+    }
 }
 
 void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
@@ -2028,21 +2125,33 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
 
 HRESULT Filter::Stop() {
     trace().add(traceStop, traceId_);
+    flushing_ = true;
+    ++generation_;
+    SetEvent(wake_);
     state_ = State_Stopped;
-    baseKnown_ = false;
-    if (pipeline_)
-        pipeline_->reset();
+    {
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (pipeline_)
+            pipeline_->reset();
+        baseTime_ = 0;
+        baseKnown_ = false;
+#ifdef PF_RENDERER_MODE
+        hasBase_ = false;
+        pacing_ = false;
+#endif
+    }
     if (output_)
         output_->endStream();
 #ifdef PF_RENDERER_MODE
     forwardState(State_Stopped);
-    pacing_ = false;
 #endif
     trace().flush();
     return S_OK;
 }
 
 HRESULT Filter::Pause() {
+    stalled_ = false;
+    flushing_ = false;
     state_ = State_Paused;
     if (output_)
         output_->beginStream();
@@ -2054,6 +2163,8 @@ HRESULT Filter::Pause() {
 }
 
 HRESULT Filter::Run(REFERENCE_TIME tStart) {
+    stalled_ = false;
+    flushing_ = false;
     trace().add(traceRun, traceId_, tStart);
     state_ = State_Running;
     if (output_)

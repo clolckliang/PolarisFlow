@@ -46,3 +46,10 @@
   - `stop`、`eos`
 - **验收**：输入时间异常看 `sample`（`c≠0` 或 PTS 回跳）、等待过久看 `pace.d`（接近 5 ms 的循环或负等待）、下游拒收看 `receive.a`（`S_FALSE`/失败）。未接入音频测量，音画差字段标“未知/待实测”。
 - 复现：`$env:POLARISFLOW_FRC_DEBUG='1'; .\build-frc\renderer\frc\Release\pf-frc-io-check.exe`，随后查看 sync 日志。
+
+### AV-02 flush 并发与拒收计数（已完成）
+
+- **入口闸门与代次**：`Filter` 增加 `generation_`，`Receive` 进入时取代次；`BeginFlush` 先 `flushing_=true`、`++generation_`、`SetEvent(wake_)`，再向下游 `BeginFlush` 解除阻塞，最后在 `pipelineLock_` 内重置 pipeline/基准；`EndFlush` 复位后重新开放入口。`Stop` 同样关闭入口、取消旧批次并唤醒等待。
+- **锁内推送、锁外交付**：`onSample`/`onEndOfStream` 在锁内把生成帧**拷贝**到局部列表，释放锁后再 `pace`/`Receive`；因此刷新不必等下游阻塞调用。旧代次在推送后与每帧交付前各检查一次，取消的帧计入 `cancelled_` 且不发送。
+- **结果分类**：`deliver`/`forward` 返回 `Delivered/S_OK`、`Rejected/S_FALSE`、`Failed`、`Cancelled`。拒收置 `stalled_`，后续样本直接 `S_FALSE`（不计数），直到 `EndFlush`/`Run` 清除；失败只终止当前批次。成功数只统计 `S_OK`，拒收/失败/取消分别计数（`FrcCounters` ABI 未变，`dropped` 为合计，细分见 sync 日志）。
+- **自动测试**：`flushDuringDelivery`（下游 `Receive` 内屏障，另一线程 `BeginFlush` 2 s 内完成、无死锁、刷新后只出现新段像素）与 `rejectionStopsSending`（第 2 个交付被拒只计 1 次成功、后续样本停止、刷新后恢复）。`pace` 屏障无法在测试里稳定构造（独立 MPC-VR 未运行时拒收样本），留待 AV-05 实播观察，生产代码已用事件唤醒。
