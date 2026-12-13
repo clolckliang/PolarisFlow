@@ -9,11 +9,12 @@
 - 做法：缓存内部 MPCVR 的 `IBasicVideo`/`IVideoWindow` 指针；每帧检查 owner 客户区尺寸，变化时重设并记日志。
 - 验收：预览程序加 `--resize` 开关，播放中窗口改变尺寸，日志出现 `destination updated 984x661`，画面继续正常（2026-12-13 已验证）。
 
-## T2 拖动进度条的起点偏移（Codex 分析）
+## T2 拖动进度条的起点偏移（已完成）
 
 - 现象：滤镜输出的时间戳从 0 起算，seek 后与 segment 起点不一致，画面/同步偏移。
 - 需要：梳理 `IMediaSample` 时间戳来源（`InputPin::NewSegment`、`onNewSegment`、`frc::Pipeline` slot 时间、`OutputPin::deliver`），给出 offset 的引入与应用的精确位置。
-- 产出：只读分析 + 补丁方案（文件:行、伪代码、风险），不直接改代码。
+- 落地：每个 segment 开始时以**首个输入样本 PTS** 作为 `baseTime_`，输出时间戳 = `baseTime_ + slot.stamp`；`onNewSegment`/`onFlush(begin)`/`Stop` 清空基准，`NewSegment` 记日志 `segment: start=...`。不在 `NewSegment.start` 上叠加（Codex 指出会与 MPCVR 自己的 segment 起点重复）。
+- 验收：`filter-graph-io` 新增 `seekOffset`（5 秒起点，首帧时间戳落在 5 秒内、步长 60 fps）；预览程序 `--seek 4` 实测 `segment: start=40000000`，播放继续、零丢帧。
 
 ## T3 P010（10-bit）直通与处理（Codex 分析）
 

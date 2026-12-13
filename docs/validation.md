@@ -139,4 +139,4 @@ progress: in=625 out=1561 dropped=0 interpolation=on
 
 实播中确认的关键缺陷：包装器必须替播放器调用 `IBasicVideo::SetDestinationPosition`，否则 MPCVR 的 DX11 路径清空后台缓冲后跳过绘制，表现为纯黑屏。目标尺寸取自内部 MPCVR 的 `IVideoWindow::get_Owner` 窗口客户区。
 
-播放中改变窗口大小时，包装器会按内部 MPCVR 的 owner 客户区重设目标矩形（每帧检查尺寸变化，日志记 `destination updated`），不需要重新开始播放。拖动进度条的起点偏移仍未修；10-bit/P010 依赖 LAV 先转 NV12。
+播放中改变窗口大小时，包装器会按内部 MPCVR 的 owner 客户区重设目标矩形（每帧检查尺寸变化，日志记 `destination updated`），不需要重新开始播放。拖动进度条后以首个输入样本 PTS 锚定输出时间戳（日志 `segment: start=...`，预览 `--seek 4` 实测继续播放、零丢帧）；10-bit/P010 仍依赖 LAV 先转 NV12。

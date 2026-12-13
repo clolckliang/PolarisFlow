@@ -578,7 +578,7 @@ AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667
 // Builds one graph, pushes `count` frames and returns what the sink saw.
 Recorder runGraph(int count, bool passthrough, bool flushAfter,
                   pfvr::FrcCounters *counters = nullptr, REFERENCE_TIME average = 416667,
-                  int stride = 0) {
+                  int stride = 0, REFERENCE_TIME offset = 0) {
     Recorder recorder;
     IGraphBuilder *graph = nullptr;
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
@@ -635,7 +635,7 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
             sample->buffer = std::move(padded);
         }
         sample->actual = long(sample->buffer.size());
-        sample->start = REFERENCE_TIME(index) * 416667;
+        sample->start = offset + REFERENCE_TIME(index) * 416667;
         sample->stop = sample->start + 416667;
         check(memory->Receive(sample), "deliver a frame");
         sample->Release();
@@ -783,6 +783,22 @@ void paddedInput() {
                 "padded input rounds trips through the pipeline");
     }
 }
+
+// After a seek the source restarts at the segment start; the filter must keep
+// output timestamps in that media time base instead of starting at zero.
+void seekOffset() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    const REFERENCE_TIME offset = 50000000; // 5 s
+    const auto recorder = runGraph(24, false, false, nullptr, 416667, 0, offset);
+    require(recorder.records.size() == 60, "seek keeps the cadence");
+    const REFERENCE_TIME first = recorder.records.front().start;
+    require(first >= offset && first < offset + 20000, "first stamp follows the segment start");
+    for (std::size_t i = 1; i < recorder.records.size(); ++i) {
+        const auto step = recorder.records[i].start - recorder.records[i - 1].start;
+        require(step >= 165000 && step <= 168000, "seek keeps 60 fps spacing");
+    }
+}
 } // namespace
 
 int main() {
@@ -792,6 +808,7 @@ int main() {
     flushGraph();
     fractionalRate();
     paddedInput();
+    seekOffset();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

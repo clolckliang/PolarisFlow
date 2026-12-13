@@ -213,6 +213,7 @@ int wmain(int argc, wchar_t **argv) {
     int width = 1280, height = 720;
     bool stockRenderer = false;
     bool resizeTest = false;
+    double seekTo = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"--seconds" && i + 1 < argc)
@@ -225,6 +226,8 @@ int wmain(int argc, wchar_t **argv) {
             stockRenderer = true;
         else if (arg == L"--resize")
             resizeTest = true;
+        else if (arg == L"--seek" && i + 1 < argc)
+            seekTo = _wtof(argv[++i]);
         else if (arg.rfind(L"--", 0) != 0)
             file = arg;
     }
@@ -264,12 +267,14 @@ int wmain(int argc, wchar_t **argv) {
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     IGraphBuilder *graph = nullptr;
     IMediaControl *control = nullptr;
+    IMediaSeeking *seeking = nullptr;
     IMediaEventEx *events = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IGraphBuilder, reinterpret_cast<void **>(&graph))))
         return 1;
     graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void **>(&control));
     graph->QueryInterface(IID_IMediaEventEx, reinterpret_cast<void **>(&events));
+    graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void **>(&seeking));
 
     const std::wstring dir = moduleDir();
     std::wprintf(L"file=%ls seconds=%d window=%dx%d\n", file.c_str(), seconds, width, height);
@@ -353,6 +358,7 @@ int wmain(int argc, wchar_t **argv) {
     const DWORD start = GetTickCount();
     int tick = 0;
     bool resized = false;
+    bool seeked = false;
     for (;;) {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -367,6 +373,17 @@ int wmain(int argc, wchar_t **argv) {
             MoveWindow(videoWindow, 0, 0, client.right, client.bottom, TRUE);
             resized = true;
             std::puts("resized window");
+        }
+        if (seekTo >= 0 && !seeked && elapsed > 3000) {
+            LONGLONG position = LONGLONG(seekTo * 10000000.0);
+            const HRESULT moved = seeking
+                                      ? seeking->SetPositions(
+                                            &position, AM_SEEKING_AbsolutePositioning, nullptr,
+                                            AM_SEEKING_NoPositioning)
+                                      : E_NOINTERFACE;
+            std::wprintf(L"seek %.2f s: hr=0x%08lX\n", seekTo,
+                         static_cast<unsigned long>(moved));
+            seeked = true;
         }
         if (elapsed > DWORD(seconds) * 1000) {
             std::wprintf(L"break at %lu ms\n", static_cast<unsigned long>(elapsed));
@@ -405,6 +422,8 @@ int wmain(int argc, wchar_t **argv) {
     splitterOut->Release();
     if (events)
         events->Release();
+    if (seeking)
+        seeking->Release();
     if (control)
         control->Release();
     graph->Release();

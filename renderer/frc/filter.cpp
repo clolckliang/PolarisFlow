@@ -601,6 +601,8 @@ class Filter final : public IBaseFilter {
     std::wstring backend_ = L"cpu";
     Format format_;
     Frame packed_;
+    REFERENCE_TIME baseTime_ = 0;
+    bool baseKnown_ = false;
     AM_MEDIA_TYPE *accepted_ = nullptr;
     bool autoWireTried_ = false;
     std::atomic<bool> wireWatchStarted_{false};
@@ -1745,6 +1747,15 @@ HRESULT Filter::onSample(IMediaSample *sample) {
 #ifdef PF_RENDERER_MODE
     ensureDestination();
 #endif
+    // After a seek the source restarts its timeline at the segment start; the
+    // pipeline always numbers slots from zero, so shift them into media time.
+    if (!baseKnown_) {
+        REFERENCE_TIME start = 0, stop = 0;
+        if (SUCCEEDED(sample->GetTime(&start, &stop))) {
+            baseTime_ = start;
+            baseKnown_ = true;
+        }
+    }
     ++framesIn_;
     if (!enabled_) {
         // Passthrough keeps the decoder's own sample, timestamps and flags.
@@ -1778,7 +1789,8 @@ HRESULT Filter::onSample(IMediaSample *sample) {
     }
     pipeline_->push(View(source, std::size_t(format_.packed())),
                     [&](const frc::Slot &slot, View frame) {
-                        if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
+                        if (FAILED(output_->deliver(frame, baseTime_ + slot.stamp,
+                                                    baseTime_ + slot.stamp + span)))
                             ++dropped_;
                         else
                             ++framesOut_;
@@ -1791,7 +1803,8 @@ HRESULT Filter::onEndOfStream() {
     if (pipeline_ && enabled_ && !flushing_) {
         const REFERENCE_TIME span = duration();
         pipeline_->end([&](const frc::Slot &slot, View frame) {
-            if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
+            if (FAILED(output_->deliver(frame, baseTime_ + slot.stamp,
+                                        baseTime_ + slot.stamp + span)))
                 ++dropped_;
             else
                 ++framesOut_;
@@ -1803,6 +1816,8 @@ HRESULT Filter::onEndOfStream() {
 
 void Filter::onFlush(bool begin) {
     flushing_ = begin;
+    if (begin)
+        baseKnown_ = false;
     if (pipeline_)
         pipeline_->reset();
     if (output_)
@@ -1810,6 +1825,13 @@ void Filter::onFlush(bool begin) {
 }
 
 void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
+    {
+        wchar_t line[128]{};
+        StringCchPrintfW(line, 128, L"segment: start=%lld stop=%lld",
+                         static_cast<long long>(start), static_cast<long long>(stop));
+        noteEvent(line);
+    }
+    baseKnown_ = false;
     if (pipeline_)
         pipeline_->reset();
 #ifdef PF_RENDERER_MODE
@@ -1821,6 +1843,7 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
 
 HRESULT Filter::Stop() {
     state_ = State_Stopped;
+    baseKnown_ = false;
     if (pipeline_)
         pipeline_->reset();
     if (output_)
