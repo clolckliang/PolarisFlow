@@ -31,6 +31,75 @@
 namespace {
 using namespace polaris;
 
+// CP-01 persistence: one small file replaced atomically via MoveFileEx.
+// Tests override the path with POLARISFLOW_CONFIG_PATH.
+constexpr std::uint32_t savedConfigMagic = 0x50464331; // PFC1
+struct SavedConfig {
+    std::uint32_t magic = savedConfigMagic;
+    std::uint32_t version = 1;
+    std::uint32_t revision = 1;
+    std::uint32_t enabled = 0;
+    std::uint32_t mode = 0;
+    std::uint32_t radius = 6;
+    std::uint32_t gpu = 1;
+};
+
+std::wstring savedConfigPath() {
+    if (const wchar_t *overridePath = _wgetenv(L"POLARISFLOW_CONFIG_PATH");
+        overridePath && *overridePath)
+        return overridePath;
+    wchar_t base[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) > 1)
+        return std::wstring(base) + L"\\PolarisFlow\\config.bin";
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    return std::wstring(temp) + L"PolarisFlow\\config.bin";
+}
+
+bool loadSavedConfig(SavedConfig &out) {
+    SavedConfig value{};
+    const std::wstring path = savedConfigPath();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, &value, sizeof(value), &read, nullptr);
+    CloseHandle(file);
+    if (!ok || read != sizeof(value) || value.magic != savedConfigMagic || value.version != 1 ||
+        value.enabled > 1 || value.mode > 1 || value.radius < 1 || value.radius > 8 ||
+        value.gpu > 1 || value.revision == 0)
+        return false;
+    out = value;
+    return true;
+}
+
+bool storeSavedConfig(const SavedConfig &value) {
+    const std::wstring path = savedConfigPath();
+    const std::size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
+    const std::wstring temporary = path + L".tmp";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    const BOOL wrote = WriteFile(file, &value, sizeof(value), &written, nullptr);
+    FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!wrote || written != sizeof(value)) {
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+    if (!MoveFileExW(temporary.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
 enum class SinkResult { Delivered, Rejected, Failed, Cancelled };
 
 // MPC-VR's filter control interface (Include/FilterInterfaces.h). Only the
@@ -1469,13 +1538,21 @@ Filter::Filter() {
     ++live;
     traceId_ = trace().nextInstance();
     wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    char flag[8]{};
-    size_t needed = 0;
-    if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC") == 0 && flag[0] == '1')
-        enabled_ = true;
-    bool wantGpu = true;
-    if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC_GPU") == 0 && flag[0] == '0')
-        wantGpu = false;
+    SavedConfig saved{};
+    const bool savedOk = loadSavedConfig(saved);
+    const char *envEnabled = std::getenv("POLARISFLOW_FRC");
+    const char *envGpu = std::getenv("POLARISFLOW_FRC_GPU");
+    const bool enabled = envEnabled ? (envEnabled[0] == '1')
+                                    : (savedOk ? saved.enabled != 0 : false);
+    bool wantGpu = envGpu ? (envGpu[0] != '0') : (savedOk ? saved.gpu != 0 : true);
+    int radius = savedOk ? static_cast<int>(saved.radius) : 6;
+    if (const char *envRadius = std::getenv("POLARISFLOW_FRC_RADIUS")) {
+        const int value = std::atoi(envRadius);
+        if (value >= 1 && value <= 16)
+            radius = value;
+    }
+    enabled_ = enabled;
+    radius_ = radius;
     matcher_ = std::make_unique<CpuMatcher>();
 #ifdef PF_VULKAN
     if (wantGpu) {
@@ -1493,13 +1570,15 @@ Filter::Filter() {
     instanceId_ = instanceCounter_++;
     controlActive_ = {};
     controlActive_.instanceId = instanceId_;
-    controlActive_.enabled = enabled_ ? 1 : 0;
-    controlActive_.radius = static_cast<std::uint32_t>(radius_);
+    controlActive_.enabled = enabled ? 1 : 0;
+    controlActive_.radius = static_cast<std::uint32_t>(radius);
     controlActive_.mode = 0;
     controlActive_.gpu = wantGpu ? 1 : 0;
-    controlSource_ = (std::getenv("POLARISFLOW_FRC") || std::getenv("POLARISFLOW_FRC_GPU"))
-                         ? pfvr::frcSourceEnvironment
-                         : pfvr::frcSourceDefault;
+    controlRevision_ = savedOk ? saved.revision : 1;
+    controlActive_.expectedRevision = controlRevision_;
+    controlSource_ = (envEnabled || envGpu) ? pfvr::frcSourceEnvironment
+                     : savedOk           ? pfvr::frcSourceSaved
+                                         : pfvr::frcSourceDefault;
     injectSynthesisFailure_ = std::getenv("POLARISFLOW_FRC_TEST_SYNTH_FAIL") != nullptr;
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
@@ -2177,6 +2256,13 @@ HRESULT Filter::Apply(std::uint32_t previewId, pfvr::FrcApplyV1 *result) {
     controlActive_.expectedRevision = controlRevision_ + 1;
     ++controlRevision_;
     controlSource_ = pfvr::frcSourceControl;
+    SavedConfig saved{};
+    saved.revision = controlRevision_;
+    saved.enabled = controlActive_.enabled;
+    saved.mode = controlActive_.mode;
+    saved.radius = controlActive_.radius;
+    saved.gpu = controlActive_.gpu;
+    storeSavedConfig(saved);
     previews_.erase(found);
     result->ok = 1;
     result->revision = controlRevision_;
@@ -2650,12 +2736,6 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
         // 10-bit sources are forwarded untouched; the pipeline is 8-bit only.
         pipeline_.reset();
     } else {
-        radius_ = 6;
-        if (const char *env = std::getenv("POLARISFLOW_FRC_RADIUS")) {
-            const int value = std::atoi(env);
-            if (value >= 1 && value <= 16)
-                radius_ = value;
-        }
         try {
             pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_,
                                                         Mode::Balanced, radius_, *matcher_);

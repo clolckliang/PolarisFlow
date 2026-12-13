@@ -1716,10 +1716,104 @@ void controlHealth() {
     _putenv_s("POLARISFLOW_FRC_TEST_SYNTH_FAIL", "");
     check(h.filter->Stop(), "stop health filter");
 }
+
+// CP-01: saved config wins over defaults, environment wins over saved, and a
+// corrupt blob falls back to defaults.
+void persistence() {
+    const wchar_t *path = L"pf-config-test.bin";
+    _putenv_s("POLARISFLOW_CONFIG_PATH", "pf-config-test.bin");
+    _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_FRC_GPU", "");
+    _putenv_s("POLARISFLOW_FRC_RADIUS", "");
+    DeleteFileW(path);
+
+    Harness first;
+    pfvr::IFrcControl *control = nullptr;
+    check(first.filter->QueryInterface(pfvr::frcControlId, reinterpret_cast<void **>(&control)),
+          "persistence control");
+    pfvr::FrcActiveV1 active{};
+    active.size = 0;
+    check(control->GetActive(&active), "fresh active");
+    require(active.source == pfvr::frcSourceDefault, "fresh key uses defaults");
+    pfvr::FrcConfigV1 config = active.config;
+    config.size = sizeof(config);
+    config.instanceId = active.config.instanceId;
+    config.expectedRevision = active.revision;
+    config.enabled = 1;
+    config.radius = 7;
+    pfvr::FrcValidationV1 validation{};
+    std::uint32_t preview = 0;
+    check(control->BeginPreview(&config, &validation, &preview), "persist preview");
+    require(validation.ok == 1 && validation.requiresReconnect == 0, "persist preview valid");
+    pfvr::FrcApplyV1 applied{};
+    check(control->Apply(preview, &applied), "persist apply");
+    require(applied.ok == 1, "persist apply succeeds");
+    control->Release();
+    check(first.filter->Stop(), "stop persistence writer");
+
+    Harness second;
+    pfvr::IFrcControl *saved = nullptr;
+    check(second.filter->QueryInterface(pfvr::frcControlId, reinterpret_cast<void **>(&saved)),
+          "saved control");
+    pfvr::FrcActiveV1 loaded{};
+    loaded.size = 0;
+    check(saved->GetActive(&loaded), "saved active");
+    require(loaded.source == pfvr::frcSourceSaved && loaded.config.enabled == 1 &&
+                loaded.config.radius == 7,
+            "saved config is loaded by a new instance");
+    saved->Release();
+    check(second.filter->Stop(), "stop saved reader");
+
+    _putenv_s("POLARISFLOW_FRC", "0");
+    Harness third;
+    pfvr::IFrcControl *overridden = nullptr;
+    check(third.filter->QueryInterface(pfvr::frcControlId,
+                                       reinterpret_cast<void **>(&overridden)),
+          "override control");
+    pfvr::FrcActiveV1 envActive{};
+    envActive.size = 0;
+    check(overridden->GetActive(&envActive), "override active");
+    require(envActive.source == pfvr::frcSourceEnvironment && envActive.config.enabled == 0 &&
+                envActive.config.radius == 7,
+            "environment overrides enabled but keeps saved radius");
+    overridden->Release();
+    check(third.filter->Stop(), "stop override reader");
+
+    _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_FRC_GPU", "");
+    HANDLE corruptFile =
+        CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(corruptFile != INVALID_HANDLE_VALUE, "corrupt file created");
+    const BYTE junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    DWORD written = 0;
+    const BOOL wrote = WriteFile(corruptFile, junk, sizeof(junk), &written, nullptr);
+    CloseHandle(corruptFile);
+    require(wrote && written == sizeof(junk), "corrupt blob written");
+
+    Harness fourth;
+    pfvr::IFrcControl *corrupt = nullptr;
+    check(fourth.filter->QueryInterface(pfvr::frcControlId,
+                                        reinterpret_cast<void **>(&corrupt)),
+          "corrupt control");
+    pfvr::FrcActiveV1 fallback{};
+    fallback.size = 0;
+    check(corrupt->GetActive(&fallback), "corrupt active");
+    require(fallback.source == pfvr::frcSourceDefault && fallback.config.enabled == 0 &&
+                fallback.config.radius == 6,
+            "corrupt blob falls back to defaults");
+    corrupt->Release();
+    check(fourth.filter->Stop(), "stop corrupt reader");
+
+    _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_CONFIG_PATH", "");
+    DeleteFileW(path);
+}
 } // namespace
 
 int main() {
     check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "COM initialization");
+    _putenv_s("POLARISFLOW_CONFIG_PATH", "pf-config-test.bin");
+    DeleteFileW(L"pf-config-test.bin");
     passthroughGraph();
     interpolationGraph();
     flushGraph();
@@ -1743,6 +1837,7 @@ int main() {
     algoApi();
     controlApi();
     controlHealth();
+    persistence();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

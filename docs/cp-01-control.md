@@ -32,6 +32,15 @@
 - 后端不会自动重连；UI 需通过 `GetHealth` 展示回退原因；
 - 测试注入：`POLARISFLOW_FRC_TEST_SYNTH_FAIL=1` 让下一次合成抛 `injected synthesis failure`（仅测试用）。
 
+### 持久化
+
+- 路径：`%LOCALAPPDATA%\PolarisFlow\config.bin`，可用 `POLARISFLOW_CONFIG_PATH` 覆盖（测试用）；
+- 内容：单个定长 `SavedConfig`（magic `PFC1`、version、revision、enabled、mode、radius、gpu）；
+- 写入：先写 `<path>.tmp`、`FlushFileBuffers`，再 `MoveFileEx(REPLACE_EXISTING | WRITE_THROUGH)` 原子替换；
+- 读取：长度/magic/version/范围任一不符即视为损坏，回退默认透传，不阻塞播放；
+- 来源优先级：**环境变量 > 保存文件 > 默认**；`GetActive.source` 相应为 `environment` / `saved` / `default`；
+- `Apply` 成功（含热应用）后立即保存新 revision。
+
 ## 测试
 
 `controlApi`（`tests/filter_graph_io.cpp`）：
@@ -46,15 +55,15 @@
 - 打开慢预览 → 另一个预览先应用 → 慢预览 Apply 报 stale 并保留 A；
 - 环境来源标记。
 - `controlHealth`：注入一次合成异常 → 当前帧透传、`GetHealth.fallbackActive=1`、原因含 `injected`、后续帧继续交付；重新 `Apply` 同一请求配置成功，`fallbackActive` 清零，后续帧恢复插帧。
+- `persistence`：删除保存文件后新实例为 `default`；Apply 后新实例读到 `saved` 且 enabled/radius 正确；设置 `POLARISFLOW_FRC=0` 时 `source=environment`、enabled 被覆盖而 radius 仍来自保存值；写入 8 字节损坏 blob 后新实例回退 `default`（enabled=0、radius=6）。
 
 全套 9/9。
 
 ## 尚未完成（后续轮次）
 
-1. **设备丢失/重建**：后端失联时回退透传并把原因写入配置状态。
-2. **持久化**：`frcSourceSaved` 尚未接入注册表/文件；目前只用环境与默认值。
-3. **CP-02 面板**：草稿 B/实际生效值/回退原因的 UI 展示。
-4. **热应用回滚测试**：当前只在 pipeline 构造失败时回滚；缺少可控失败注入用例。
+1. **CP-02 面板**：草稿 B/实际生效值/回退原因的 UI 展示。
+2. **热应用回滚测试**：当前只在 pipeline 构造失败时回滚；缺少可控失败注入用例。
+3. **跨进程控制**：CP-03 的本地通道与实例握手尚未开始。
 
 ## 设计约束
 
