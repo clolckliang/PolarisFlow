@@ -1,0 +1,3 @@
+[submodule "renderer/mpc-vr"]
+	path = renderer/mpc-vr
+	url = https://github.com/kannagi0303/MPC-VR-Edition.git

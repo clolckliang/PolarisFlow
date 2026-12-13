@@ -106,3 +106,27 @@ for name, error in sse.items():
 | 播放 | 接入播放器后记录丢帧、音画偏移、跳转恢复、字幕和呈现时间 |
 
 例如 24 → 60 fps 每秒约有 24 个源帧间隔、60 个输出时刻。不要把一次双向搜索的耗时按每个输出帧重复相加。显示间隔约为 16.67 ms，实际能否连续呈现还取决于解码、队列及渲染器。
+
+## 4. 用 MVUtensils 作离线对照
+
+[MVUtensils](https://github.com/myrsloik/mvutensils) 是 VapourSynth 的运动估计与补偿插件。这里通过 Python 单独调用，PolarisFlow 的播放器和离线核心都不依赖该插件。参考[上游实现](https://github.com/myrsloik/mvutensils/tree/858d6c9909fc5f6c1c53ffb7189e7ffaf177032a)，工程声明 GPL-2.0-or-later。本次测量使用发布的 Python 包。准备好 FFmpeg、CPU 转换器，在独立 Python 环境运行。
+
+```sh
+python -m pip install numpy==2.3.5 vapoursynth==82 vapoursynth-mvutensils==10
+python tools/compare_mvu.py build/pf-convert
+```
+
+Windows 的转换器参数可换成 `build/Release/pf-convert.exe`。测试环境为 Linux x86-64、Python 3.12。输入 SHA-256 为 `760cca3c52c2f32c6eb731b12e062c64eeb95b2264edb9080b0702b426c18caa`。使用第 2 节的同一批 30 张留出帧。将 NV12 原样拆成 YUV420P8 三平面，验证各方法保留的原帧。MVUtensils 使用 8×8 块、AnalyseMany 的 radius=1 和 FlowFPS 的 blend=True。radius 指时间范围，PolarisFlow 的 4 指空间搜索半径。
+
+| 方法 | Y-PSNR |
+| --- | ---: |
+| 前帧保持 | 28.71 dB |
+| PolarisFlow CPU | 29.83 dB |
+| 两帧平均 | 31.00 dB |
+| MVU 整像素、无重叠 | 30.80 dB |
+| MVU 整像素、重叠 4 | 31.05 dB |
+| MVU 半像素、无重叠 | 31.09 dB |
+| MVU 半像素、重叠 4 | 31.23 dB |
+| 同上，仅关闭 extramask | 31.22 dB |
+
+这组对照只改变 MVUtensils 内部的 pel、overlap 和 extramask。半像素与重叠合计提高 0.43 dB，无法解释两个实现之间的全部差距。下一组实验在 PolarisFlow 上单独加入半像素细化，固定同一输入和计时方法，再比较重叠块。还需要实拍平移、快速遮挡、细线、硬切和 24 → 60 的非中点相位。单段合成样片的分数不能预测电影观感或 RX 590 帧耗时。

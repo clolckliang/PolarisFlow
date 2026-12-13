@@ -17,8 +17,8 @@ Cadence 用整数余数累加输出位置。24→60 的前五个采样位置是 
 ## 下一阶段
 
 - 保留 CPU 基线。将 Vulkan 上传缓冲与命令缓冲复用，改为分层搜索和局部亚像素细化，增加时间戳查询。当前 32 位暂存每个亮度样本并同步等待队列完成，主要用于验证。
-- 先尝试 D3D11 共享纹理与 Vulkan 外部内存互操作，确认同一物理设备、格式、同步和回退路径。随后加入 DirectShow 时间戳、seek/flush 和外挂字幕后合成。避免驱动不支持时重复复制整帧。
+- 先尝试 D3D11 共享纹理与 Vulkan 外部内存互操作，确认同一物理设备、格式、同步和回退路径。[接入预览](mpcvr.md) 已增加可选输入 PTS 观察，下一步验证 seek/flush 后的实际调度和外挂字幕后合成。避免驱动不支持时重复复制整帧。
 - 针对 1080p 源先在源分辨率插帧，交给 MPC Video Renderer 放大。原生 4K、P010 和 HDR 单独验证。
 - 评估小型卷积网络预测候选融合权重。普通视频缺少游戏引擎提供的深度和运动向量，需以光流残差和遮挡提示构造新的训练输入。加入网络前先证明它优于可复现的规则基线。
 
-参考 [AMD Optical Flow](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/optical-flow/)、[Arm NFRU](https://huggingface.co/Arm/neural-frame-rate-upscaling) 和 [MPC-VR-Edition](https://github.com/kannagi0303/MPC-VR-Edition)。引入外部代码或权重前分别核对许可。
+参考 [AMD Optical Flow](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/optical-flow/)、[Arm NFRU](https://huggingface.co/Arm/neural-frame-rate-upscaling)。可选适配器已使用 [MPC-VR-Edition](https://github.com/kannagi0303/MPC-VR-Edition) 的时序代码，具体版本见[接入说明](mpcvr.md)。

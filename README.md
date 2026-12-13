@@ -2,7 +2,9 @@
 
 面向 **Radeon RX 590 8GB（Polaris）** 的视频插帧实验项目。目标是在 Windows 上用 PotPlayer 播放电影，先在 1080p 源分辨率完成插帧，再由 MPC Video Renderer 输出到 4K 显示器。优先解决人物轮廓重影、镜头平移抖动和切镜混帧。
 
-**v0.1.0 是离线参考实现。** 目前可以转换定帧率 NV12 裸视频，比较 CPU 和 Vulkan 运动估计结果。还没有可安装的 PotPlayer / DirectShow 滤镜，也没有 RX 590 实机帧耗时、零拷贝、音频同步或 HDR 支持。
+**v0.2 接入预览** 新增可选的 [Windows x64 MPC-VR 适配器](docs/mpcvr.md)、只读属性页和 Edition 输入时间戳观察器。当前播放器仍由原后端处理画面，PolarisFlow 尚未向播放器插帧。适配器已交叉编译，Windows 实播和 RX 590 帧耗时待验证。
+
+**v0.1.0 离线核心** 可以转换定帧率 NV12 裸视频，比较 CPU 和 Vulkan 运动估计结果。下方示例使用离线核心。零拷贝、音频同步和 HDR 仍待开发。
 
 [算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md)
 
@@ -102,12 +104,14 @@ ctest --test-dir build-vk -V
 | 插帧是否提高画质 | [合成样片实验](docs/validation.md)中，当前算法优于保持前帧，落后于两帧平均 | 运动边界、遮挡和真实电影片段 |
 | 1080p 能否实时播放 | 尚无 RX 590 实机数据 | 分阶段计时、帧间隔和丢帧数 |
 
-下一步先测量并减少 Vulkan 的重复分配与同步等待，再评估分层运动搜索、亚像素细化和遮挡处理。详见[设计与验证计划](docs/design.md)。AMD FidelityFX、Arm NFRU 和 MPC-VR-Edition 目前仅作为研究参考，工程没有引入其代码或模型权重。
+下一步先测量并减少 Vulkan 的重复分配与同步等待，再评估分层运动搜索、亚像素细化和遮挡处理。详见[设计与验证计划](docs/design.md)。MPC-VR-Edition 已固定为可选子模块。AMD FidelityFX 和 Arm NFRU 仅作为研究参考。
 
 ## 代码导航
 
 | 文件 | 职责 |
 | --- | --- |
+| [适配器](renderer/host.cpp) 和 [后端准备脚本](renderer/prepare.py) | DirectShow 聚合、属性页及可选时间戳观察 |
+| [MVUtensils 对照](tools/compare_mvu.py) | 在相同的留出帧上比较整像素、半像素和重叠块 |
 | [flow.hpp](include/polaris/flow.hpp) 和 [flow.cpp](src/flow.cpp) | 帧率调度、CPU 搜索、帧对和画面合成 |
 | [vulkan.cpp](src/vulkan.cpp) 和 [sad.comp](shaders/sad.comp) | 设备选择、数据传输、计算派发和块匹配 |
 | [convert.cpp](apps/convert.cpp) 和 [d3d11_probe.c](apps/d3d11_probe.c) | 离线转换与 Windows 能力查询 |
