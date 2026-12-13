@@ -291,6 +291,19 @@ M5 的验收口径是 bikes ≥ 27.9 dB（与 MVU 差距 < 0.5），同时四组
 
 结论：在当前“每相位一次 submit + 同步回读”的架构下，余量只能靠异步流水或 M3 零拷贝，不再做微调。
 
+### 5.10 被否决：四分之一像素搜索（pel=4）
+
+用 `POLARISFLOW_FRC_PEL=4` 在 CPU 路径实现通用分数采样（pel 分之一的双线性权重）与 ±2/4 子像素细化，并修正了 merge 写回时固定 `dx*2` 的假设（pel≠2 时应乘 fine pel）。320×180、balanced：
+
+| 配置 | ts2 30→60 | ts2 24→60 | BBB | bikes |
+| --- | ---: | ---: | ---: | ---: |
+| pel=2 基线 r6 | 30.923 | 31.711 | 34.127 | 27.020 |
+| pel=4 r6 | 30.920 | 31.712 | 34.123 | 27.013 |
+| pyramid r16 pel=2 | 30.906 | 31.661 | 35.346 | 27.615 |
+| pyramid r16 pel=4（merge 修正后） | — | — | 35.343 | 27.614 |
+
+除 BBB 的 UV +0.046 外全部持平或 −0.01 内，画质没有提升；GPU 着色器未实现 pel=4（需要同步重写细化分支与 parity），因此不值得移植。代码已全部回退，只保留“merge 的 fine-pel 乘法”这一发现，供将来真正需要 pel≠2 时参考。
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。
