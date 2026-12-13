@@ -41,6 +41,14 @@ $env:POLARISFLOW_FRC = '1'
 
 不设置时滤镜完全透传，播放器行为与未安装时一致。排查时可用 `$env:POLARISFLOW_FRC_GPU = '0'` 强制 CPU 后端。
 
+也可以直接用脚本：
+
+```powershell
+.\tools\play_with_frc.ps1 -File "D:\movie.mkv"
+```
+
+脚本会设置开关、启动 Pure Codec 或 DAUM 路径下的 PotPlayer，并检查 DLL 是否加载、打印 `%TEMP%\PolarisFlowFRC-play.log` 的最后几行。
+
 ## 5. 验证
 
 右键 → 滤镜 → PolarisFlow FRC → 属性，属性页会显示：
@@ -74,6 +82,8 @@ $env:POLARISFLOW_FRC = '1'
 | 属性页显示 no status | 打开的是别的滤镜属性页 | 确认选中的是 PolarisFlow FRC |
 
 安装失败时脚本会打印 `DllRegisterServer` 的 HRESULT 和 `%TEMP%\PolarisFlowFRC-install.log` 的最后几行。`0x80070005` 表示没有管理员权限；其它错误码按日志里的步骤定位（`register class` 或 `register filter`）。滤镜列表登记失败不影响按 CLSID 添加外部滤镜，脚本会把它作为警告显示。
+
+每次建图还会在 `%TEMP%\PolarisFlowFRC-play.log` 写一行 `start: interpolation=… backend=… rate=… size=… stride=…`，直接回答「这轮播放开没开插帧、用的哪个后端、协商到的步长」。
 
 ## 8. 已知限制
 

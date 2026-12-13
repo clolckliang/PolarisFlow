@@ -65,6 +65,49 @@ void noteRejectedType(const AM_MEDIA_TYPE *type) {
     std::fclose(file);
 }
 
+// One line per graph build: tells us whether interpolation was actually enabled.
+void noteStart(bool interpolation, const std::wstring &backend, Rate source, Rate target,
+               int stride, int width, int height) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    StringCchCatW(path, MAX_PATH, L"PolarisFlowFRC-play.log");
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path, L"a, ccs=UTF-8") != 0 || !file)
+        return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::fwprintf(file,
+                  L"%04u-%02u-%02u %02u:%02u:%02u start: interpolation=%ls backend=%ls "
+                  L"rate=%d/%d->%d/%d size=%dx%d stride=%d\n",
+                  now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+                  interpolation ? L"on" : L"off", backend.c_str(), source.num, source.den,
+                  target.num, target.den, width, height, stride);
+    std::fclose(file);
+}
+
+void noteEvent(const wchar_t *text) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    StringCchCatW(path, MAX_PATH, L"PolarisFlowFRC-play.log");
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path, L"a, ccs=UTF-8") != 0 || !file)
+        return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::fwprintf(file, L"%04u-%02u-%02u %02u:%02u:%02u %ls\n", now.wYear, now.wMonth, now.wDay,
+                  now.wHour, now.wMinute, now.wSecond, text);
+    std::fclose(file);
+}
+
+void noteConnect(const wchar_t *stage, HRESULT hr) {
+    wchar_t line[200]{};
+    StringCchPrintfW(line, 200, L"connect: %ls hr=0x%08lX", stage,
+                     static_cast<unsigned long>(hr));
+    noteEvent(line);
+}
+
 struct Format {
     Size size{0, 0};
     int stride = 0; // bytes per plane row; >= size.width when the decoder pads
@@ -311,6 +354,7 @@ class OutputPin final : public PinBase {
     IMemInputPin *sink_ = nullptr;
     IMemAllocator *allocator_ = nullptr;
     int width_ = 0, height_ = 0, stride_ = 0;
+    bool deliveryLogged_ = false;
 };
 
 class Filter final : public IBaseFilter {
@@ -354,6 +398,7 @@ class Filter final : public IBaseFilter {
     void onNewSegment();
     HRESULT configure(const AM_MEDIA_TYPE *type);
     void counters(pfvr::FrcCounters &out) const;
+    void logProgress();
     bool enabled() const { return enabled_; }
 
     InputPin *input() const { return input_; }
@@ -377,9 +422,11 @@ class Filter final : public IBaseFilter {
     Frame packed_;
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
+    bool logged_ = false;
     bool flushing_ = false;
     bool enabled_ = false;
     std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
+    std::uint64_t milestone_ = 120;
 };
 
 // ---------------------------------------------------------------- pins
@@ -584,24 +631,36 @@ HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
     HRESULT hr = other->ReceiveConnection(this, type);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        noteConnect(L"downstream ReceiveConnection", hr);
         return hr;
+    }
     IMemInputPin *sink = nullptr;
     hr = other->QueryInterface(IID_IMemInputPin, reinterpret_cast<void **>(&sink));
     if (FAILED(hr)) {
+        noteConnect(L"downstream IMemInputPin", hr);
         other->Disconnect();
         return hr;
     }
     IMemAllocator *allocator = nullptr;
     hr = sink->GetAllocator(&allocator);
+    if (FAILED(hr) || !allocator)
+        noteConnect(L"downstream GetAllocator", FAILED(hr) ? hr : E_FAIL);
     ALLOCATOR_PROPERTIES props{2, long(format.buffer()), 1, 0};
     ALLOCATOR_PROPERTIES actual{};
     if (SUCCEEDED(hr) && allocator) {
         hr = allocator->SetProperties(&props, &actual);
-        if (SUCCEEDED(hr) && actual.cbBuffer < props.cbBuffer)
+        if (SUCCEEDED(hr) && actual.cbBuffer < props.cbBuffer) {
+            noteConnect(L"downstream allocator size", E_OUTOFMEMORY);
             hr = E_OUTOFMEMORY;
-        if (SUCCEEDED(hr))
+        }
+        if (SUCCEEDED(hr)) {
             hr = allocator->Commit();
+            if (FAILED(hr))
+                noteConnect(L"downstream allocator commit", hr);
+        } else if (FAILED(hr)) {
+            noteConnect(L"downstream SetProperties", hr);
+        }
     }
     if (FAILED(hr)) {
         if (allocator)
@@ -615,6 +674,12 @@ HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
     setGeometry(format.size.width, format.size.height, format.stride);
     attach(other, type);
     owner()->configure(type);
+    {
+        wchar_t line[160]{};
+        StringCchPrintfW(line, 160, L"connect: downstream ok stride=%d buffer=%d", format.stride,
+                         format.buffer());
+        noteEvent(line);
+    }
     return S_OK;
 }
 
@@ -645,8 +710,13 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
         return VFW_E_NOT_CONNECTED;
     IMediaSample *sample = nullptr;
     HRESULT hr = allocator_->GetBuffer(&sample, nullptr, nullptr, 0);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        if (!deliveryLogged_) {
+            noteConnect(L"GetBuffer", hr);
+            deliveryLogged_ = true;
+        }
         return hr;
+    }
     BYTE *target = nullptr;
     if (SUCCEEDED(sample->GetPointer(&target)) && target && width_ > 0) {
         if (stride_ == width_) {
@@ -664,14 +734,19 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
                             sourceUV + std::size_t(y) * width_, width_);
         }
     }
-    else
+    else {
         hr = E_FAIL;
+    }
     if (SUCCEEDED(hr)) {
         sample->SetActualDataLength(long(std::size_t(stride_) * height_ * 3 / 2));
         sample->SetTime(&start, &end);
         sample->SetSyncPoint(TRUE);
         sample->SetPreroll(FALSE);
         hr = sink_->Receive(sample);
+        if (FAILED(hr) && !deliveryLogged_) {
+            noteConnect(L"downstream Receive", hr);
+            deliveryLogged_ = true;
+        }
     }
     sample->Release();
     return hr;
@@ -972,6 +1047,11 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
     } catch (...) {
         return E_FAIL;
     }
+    if (!logged_) {
+        noteStart(enabled_, backend_, source_, target_, format_.stride, format_.size.width,
+                  format_.size.height);
+        logged_ = true;
+    }
     return S_OK;
 }
 
@@ -988,6 +1068,20 @@ void Filter::counters(pfvr::FrcCounters &out) const {
     wcsncpy_s(out.backend, backend_.c_str(), _TRUNCATE);
 }
 
+void Filter::logProgress() {
+    const auto produced = framesOut_.load();
+    if (produced < milestone_)
+        return;
+    wchar_t line[200]{};
+    StringCchPrintfW(line, 200, L"progress: in=%llu out=%llu dropped=%llu interpolation=%ls",
+                     static_cast<unsigned long long>(framesIn_.load()),
+                     static_cast<unsigned long long>(produced),
+                     static_cast<unsigned long long>(dropped_.load()),
+                     enabled_ ? L"on" : L"off");
+    noteEvent(line);
+    milestone_ = produced + 240;
+}
+
 HRESULT Filter::onSample(IMediaSample *sample) {
     if (flushing_ || !format_.valid)
         return S_FALSE;
@@ -999,6 +1093,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
             ++framesOut_;
         else
             ++dropped_;
+        logProgress();
         return S_OK;
     }
     BYTE *data = nullptr;
@@ -1028,6 +1123,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
                         else
                             ++framesOut_;
                     });
+    logProgress();
     return S_OK;
 }
 
