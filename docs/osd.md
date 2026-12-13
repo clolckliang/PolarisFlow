@@ -58,4 +58,5 @@ OSD-01 只提供数据；不改变渲染、不引入图形依赖。
 - 预览工具新增 `--overlay`（播放时在视频窗口上显示同一四行）与 `--overlay-selftest`。自检输出：`layered=1 transparent=1 noactivate=1 stoleFocus=0 clickThrough=1`，判定 PASS；`--overlay` 播放 6 s 正常结束。
 - **渲染器接入（已实现）**：`POLARISFLOW_OSD=1` 时 `Filter::configure` 启动 `OsdThread`（专用线程创建/销毁窗口、处理热键）。owner 取内层 `IVideoWindow::get_Owner`，左上角偏移取 `IBasicVideo::GetDestinationPosition`；每次交付节流 500 ms 推送快照，`Stop` 隐藏、析构 `join` 线程。默认热键 **F2**，可用 `POLARISFLOW_OSD_HOTKEY=<虚拟键码>` 覆盖（如 `113` 为 F2）。
 - **测试**：`filter_renderer` 设置 `POLARISFLOW_OSD=1`，验证浮层窗口存在、`WS_EX_LAYERED/TRANSPARENT/NOACTIVATE`、不抢焦点，并在 `Stop` + `Release` 后确认窗口销毁；全套 9/9。
+- **PotPlayer 实播验证（2026-12-13）**：部署最新 `.ax` 后带 `POLARISFLOW_OSD=1` 播放，`EnumWindows` 找到 `PolarisFlowOsdOverlay`，`exstyle=0x80800A8`（LAYERED/TRANSPARENT/NOACTIVATE/TOPMOST/TOOLWINDOW）；设置 owner 后进程主窗口仍是 PotPlayer。`POLARISFLOW_OSD_HOTKEY=120`（F9）实测可见性 True→False→True，关闭播放器后窗口计数为 0。
 - **未完成**：真实 PotPlayer 下的全屏模式、DPI 缩放、字幕避让与不可用回退；当前环境屏幕抓取仍挂起，截图验收留待可交互桌面。

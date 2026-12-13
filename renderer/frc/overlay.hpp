@@ -1,9 +1,27 @@
 #pragma once
 #include <windows.h>
 
+#include <cstdarg>
+#include <cstdio>
 #include <cwchar>
 
 namespace pfvr {
+inline void osdTrace(const wchar_t *format, ...) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    wcscat_s(path, L"PolarisFlowFRC-osd.log");
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path, L"a, ccs=UTF-8") != 0 || !file)
+        return;
+    va_list args;
+    va_start(args, format);
+    vfwprintf(file, format, args);
+    va_end(args);
+    fwprintf(file, L"\n");
+    fclose(file);
+}
+
 // Small layered overlay used by the preview first and by the renderer later.
 // It never takes focus (WS_EX_NOACTIVATE), is click-through (WS_EX_TRANSPARENT
 // plus HTTRANSPARENT) and stays above the owner without owning it.
@@ -23,16 +41,21 @@ class OsdOverlay {
             cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
             cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
             cls.lpszClassName = className;
-            if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                osdTrace(L"osd: RegisterClass failed err=%lu", GetLastError());
                 return false;
+            }
             registered = true;
         }
         hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
                                     WS_EX_TOOLWINDOW,
                                 className, L"PolarisFlow OSD", WS_POPUP, 0, 0, 10, 10,
                                 nullptr, nullptr, instance, this);
-        if (!hwnd_)
+        if (!hwnd_) {
+            osdTrace(L"osd: CreateWindowEx failed err=%lu", GetLastError());
             return false;
+        }
+        osdTrace(L"osd: overlay window created hwnd=%p", hwnd_);
         SetLayeredWindowAttributes(hwnd_, 0, 224, LWA_ALPHA);
         return true;
     }
@@ -64,6 +87,8 @@ class OsdOverlay {
     // Place the overlay at the owner's top-left client corner.
     void follow(HWND owner, int margin = 12) {
         owner_ = owner;
+        if (hwnd_ && owner_)
+            SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner_));
         margin_ = margin;
         offset_ = {margin, margin};
         reposition();
@@ -73,6 +98,8 @@ class OsdOverlay {
     // rectangle reported by the renderer).
     void followClient(HWND owner, POINT offset) {
         owner_ = owner;
+        if (hwnd_ && owner_)
+            SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner_));
         offset_ = offset;
         margin_ = 0;
         reposition();
@@ -100,6 +127,10 @@ class OsdOverlay {
         case WM_NCHITTEST:
             // Let clicks reach the video/renderer underneath.
             return HTTRANSPARENT;
+        case WM_CLOSE:
+            // The overlay must not be closed by the player's window management;
+            // OsdThread stops it explicitly with WM_STOP.
+            return 0;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         case WM_ERASEBKGND:

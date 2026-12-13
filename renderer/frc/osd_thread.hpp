@@ -92,7 +92,9 @@ class OsdThread {
         if (_wgetenv_s(&needed, buffer, 16, L"POLARISFLOW_OSD_HOTKEY") == 0 && needed &&
             iswdigit(buffer[0]))
             hotkey = static_cast<unsigned>(_wtoi(buffer));
-        RegisterHotKey(overlay.hwnd(), hotkeyId, MOD_NOREPEAT, hotkey);
+        const BOOL hotkeyRegistered = RegisterHotKey(overlay.hwnd(), hotkeyId, MOD_NOREPEAT, hotkey);
+        osdTrace(L"osd: hotkey vk=%u registered=%d err=%lu", hotkey, hotkeyRegistered,
+                 GetLastError());
         bool requested = true;
         bool userVisible = true;
         MSG message{};
@@ -100,6 +102,7 @@ class OsdThread {
             if (message.message == WM_STOP)
                 break;
             if (message.message == WM_HOTKEY && message.wParam == hotkeyId) {
+                osdTrace(L"osd: hotkey toggled userVisible=%d", !userVisible);
                 userVisible = !userVisible;
                 if (requested && userVisible)
                     overlay.show();
@@ -116,14 +119,13 @@ class OsdThread {
             if (!copy.valid)
                 continue;
             requested = copy.visible;
-            if (!requested) {
+            if (!requested || !userVisible) {
                 overlay.hide();
                 continue;
             }
             overlay.setLines(copy.lines);
             overlay.followClient(copy.owner, copy.offset);
-            if (userVisible)
-                overlay.show();
+            overlay.show();
         }
         UnregisterHotKey(overlay.hwnd(), hotkeyId);
         overlay.destroy();
