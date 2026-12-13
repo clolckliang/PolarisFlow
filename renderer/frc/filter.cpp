@@ -17,12 +17,15 @@
 #include <olectl.h>
 #include <string>
 #include <strsafe.h>
+#include <thread>
 
 namespace {
 using namespace polaris;
 
-constexpr wchar_t pinIn[] = L"Input";
-constexpr wchar_t pinOut[] = L"Output";
+// Players look external filters up by pin name; "In"/"Out" is what ffdshow and
+// most transform filters use, and PotPlayer appears to expect it.
+constexpr wchar_t pinIn[] = L"In";
+constexpr wchar_t pinOut[] = L"Out";
 constexpr wchar_t filterName[] = L"PolarisFlow FRC";
 std::atomic<long> live{0};
 
@@ -509,6 +512,8 @@ class Filter final : public IBaseFilter {
     HRESULT configure(const AM_MEDIA_TYPE *type);
     void counters(pfvr::FrcCounters &out) const;
     void logProgress();
+    void autoWire();
+    bool tryAutoWireOnce();
     bool enabled() const { return enabled_; }
 
     InputPin *input() const { return input_; }
@@ -534,6 +539,9 @@ class Filter final : public IBaseFilter {
     std::wstring backend_ = L"cpu";
     Format format_;
     Frame packed_;
+    AM_MEDIA_TYPE *accepted_ = nullptr;
+    bool autoWireTried_ = false;
+    std::atomic<bool> wireWatchStarted_{false};
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
     bool logged_ = false;
@@ -942,6 +950,7 @@ Filter::Filter() {
 
 Filter::~Filter() {
     pipeline_.reset();
+    freeType(accepted_);
     input_->Release();
     output_->Release();
     if (clock_)
@@ -1200,7 +1209,129 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
                   format_.size.height);
         logged_ = true;
     }
+    if (!accepted_)
+        accepted_ = cloneType(type);
+    autoWire();
     return S_OK;
+}
+
+// Some players connect the decoder to our input and then leave the output
+// dangling. With POLARISFLOW_FRC_AUTOWIRE set the filter finishes the job:
+// it finds a sink filter (one without output pins) whose input accepts the
+// negotiated type and connects to it. The player adds the renderer only after
+// our input is connected, so keep trying in the background for a few seconds.
+void Filter::autoWire() {
+    if (autoWireTried_)
+        return;
+    autoWireTried_ = true;
+    if (!std::getenv("POLARISFLOW_FRC_AUTOWIRE"))
+        return;
+    tryAutoWireOnce();
+    if (output_->peer() || wireWatchStarted_.exchange(true))
+        return;
+    AddRef();
+    std::thread([this] {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (int i = 0; i < 60 && !output_->peer(); ++i) {
+            Sleep(i == 0 ? 250 : 100);
+            tryAutoWireOnce();
+        }
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        Release();
+    }).detach();
+}
+
+bool Filter::tryAutoWireOnce() {
+    if (!graph_ || !accepted_ || output_->peer())
+        return false;
+    noteEvent(L"autowire: looking for a sink filter");
+    IEnumFilters *filters = nullptr;
+    if (FAILED(graph_->EnumFilters(&filters)) || !filters) {
+        noteEvent(L"autowire: EnumFilters failed");
+        return false;
+    }
+    IBaseFilter *candidate = nullptr;
+    ULONG gotFilter = 0;
+    while (!output_->peer() && filters->Next(1, &candidate, &gotFilter) == S_OK && candidate) {
+        if (candidate != static_cast<IBaseFilter *>(this)) {
+            bool hasOutput = false;
+            IPin *inputs[8]{};
+            int count = 0;
+            IEnumPins *pins = nullptr;
+            if (SUCCEEDED(candidate->EnumPins(&pins)) && pins) {
+                IPin *pin = nullptr;
+                ULONG gotPin = 0;
+                while (pins->Next(1, &pin, &gotPin) == S_OK && pin) {
+                    PIN_DIRECTION direction{};
+                    pin->QueryDirection(&direction);
+                    if (direction == PINDIR_OUTPUT) {
+                        hasOutput = true;
+                    } else if (count < 8) {
+                        inputs[count++] = pin;
+                        continue;
+                    }
+                    pin->Release();
+                }
+                pins->Release();
+            }
+            CLSID id{};
+            candidate->GetClassID(&id);
+            wchar_t line[256]{};
+            StringCchPrintfW(line, 256, L"autowire: filter clsid=%08lX sink=%ls inputs=%d",
+                             id.Data1, hasOutput ? L"no" : L"yes", count);
+            noteEvent(line);
+            if (!hasOutput) {
+                for (int i = 0; i < count && !output_->peer(); ++i) {
+                    IPin *pin = inputs[i];
+                    if (SUCCEEDED(pin->QueryAccept(accepted_))) {
+                        PIN_INFO pinInfo{};
+                        if (SUCCEEDED(pin->QueryPinInfo(&pinInfo))) {
+                            StringCchPrintfW(line, 256, L"autowire: trying pin %ls",
+                                             pinInfo.achName);
+                            noteEvent(line);
+                            if (pinInfo.pFilter)
+                                pinInfo.pFilter->Release();
+                        }
+                        IPin *peer = nullptr;
+                        if (SUCCEEDED(pin->ConnectedTo(&peer)) && peer) {
+                            const HRESULT dropped = pin->Disconnect();
+                            StringCchPrintfW(line, 256, L"autowire: disconnect hr=0x%08lX",
+                                             static_cast<unsigned long>(dropped));
+                            noteEvent(line);
+                            peer->Release();
+                        }
+                        // Renderers may accept the type on QueryAccept but want a
+                        // different biSizeImage when the pin really connects.
+                        const int width = format_.size.width, height = format_.size.height;
+                        const int images[3] = {-1, 0, ((width + 63) & ~63) * height * 3 / 2};
+                        for (int attempt = 0; attempt < 3 && !output_->peer(); ++attempt) {
+                            AM_MEDIA_TYPE *variant = cloneType(accepted_);
+                            if (!variant)
+                                break;
+                            if (images[attempt] >= 0 && variant->pbFormat &&
+                                variant->cbFormat >= sizeof(VIDEOINFOHEADER))
+                                reinterpret_cast<VIDEOINFOHEADER *>(variant->pbFormat)
+                                    ->bmiHeader.biSizeImage = images[attempt];
+                            const HRESULT hr = output_->connectDownstream(pin, variant);
+                            StringCchPrintfW(line, 256,
+                                             L"autowire: attempt=%d image=%d hr=0x%08lX",
+                                             attempt, images[attempt],
+                                             static_cast<unsigned long>(hr));
+                            noteEvent(line);
+                            freeType(variant);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < count; ++i)
+                inputs[i]->Release();
+        }
+        candidate->Release();
+    }
+    filters->Release();
+    noteEvent(output_->peer() ? L"autowire: output connected" : L"autowire: gave up");
+    return output_->peer() != nullptr;
 }
 
 void Filter::counters(pfvr::FrcCounters &out) const {
@@ -1424,9 +1555,9 @@ HRESULT Filter::FindPin(LPCWSTR id, IPin **pin) {
     if (!id || !pin)
         return E_POINTER;
     *pin = nullptr;
-    if (!wcscmp(id, pinIn))
+    if (!wcscmp(id, pinIn) || !wcscmp(id, L"Input"))
         *pin = input_;
-    else if (!wcscmp(id, pinOut))
+    else if (!wcscmp(id, pinOut) || !wcscmp(id, L"Output"))
         *pin = output_;
     if (!*pin)
         return VFW_E_NOT_FOUND;

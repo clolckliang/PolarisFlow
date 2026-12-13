@@ -162,12 +162,12 @@ class UpstreamPin final : public IPin {
 AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, int stride) {
     std::memset(&header, 0, sizeof(header));
     header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    header.bmiHeader.biWidth = 320;
-    header.bmiHeader.biHeight = 180;
+    header.bmiHeader.biWidth = 1920;
+    header.bmiHeader.biHeight = 1080;
     header.bmiHeader.biPlanes = 1;
     header.bmiHeader.biBitCount = 12;
     header.bmiHeader.biCompression = 0x3231564E; // 'NV12'
-    header.bmiHeader.biSizeImage = stride * 180 * 3 / 2;
+    header.bmiHeader.biSizeImage = stride * 1080 * 3 / 2;
     header.AvgTimePerFrame = 416667;
     AM_MEDIA_TYPE type{};
     type.majortype = MEDIATYPE_Video;
@@ -179,7 +179,7 @@ AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, int stride) {
 }
 
 std::vector<Byte> frame(int seed) {
-    std::vector<Byte> data(std::size_t(320) * 180 * 3 / 2);
+    std::vector<Byte> data(std::size_t(1920) * 1080 * 3 / 2);
     for (std::size_t i = 0; i < data.size(); ++i)
         data[i] = Byte((i * 7 + seed * 13) & 0xff);
     return data;
@@ -236,7 +236,7 @@ int main() {
     check(filter->FindPin(L"Input", &input), "input pin");
 
     VIDEOINFOHEADER header{};
-    AM_MEDIA_TYPE type = mediaType(header, 320);
+    AM_MEDIA_TYPE type = mediaType(header, 1920);
     UpstreamPin upstream;
     check(input->Connect(&upstream, &type), "connect upstream pin");
     std::fprintf(stderr, "trace: upstream\n");
@@ -249,14 +249,22 @@ int main() {
     IPin *rendererIn = nullptr;
     ULONG fetched = 0;
     check(rendererPins->Next(1, &rendererIn, &fetched), "renderer input pin");
-    // Direct connect only: quartz's generic Connect crashes on this synthetic
-    // graph, and the point here is that a real renderer accepts our pin.
-    std::fprintf(stderr, "trace: direct connect\n");
-    std::fflush(stderr);
-    HRESULT connect = output->Connect(rendererIn, &type);
-    std::fprintf(stderr, "trace: direct connect hr=0x%08lx\n",
-                 static_cast<unsigned long>(connect));
-    std::fflush(stderr);
+    // With POLARISFLOW_FRC_AUTOWIRE the filter has already wired its output;
+    // otherwise connect the pins directly or ask the graph builder to render.
+    HRESULT connect = S_OK;
+    IPin *already = nullptr;
+    if (SUCCEEDED(output->ConnectedTo(&already)) && already) {
+        already->Release();
+        std::fprintf(stderr, "trace: output already connected\n");
+    } else {
+        const bool useRender = std::getenv("FRC_TEST_RENDER") != nullptr;
+        std::fprintf(stderr, "trace: %s\n", useRender ? "graph render" : "direct connect");
+        std::fflush(stderr);
+        connect = useRender ? graph->Render(output) : output->Connect(rendererIn, &type);
+        std::fprintf(stderr, "trace: connect hr=0x%08lx\n",
+                     static_cast<unsigned long>(connect));
+        std::fflush(stderr);
+    }
     if (FAILED(connect)) {
         std::fprintf(stderr, "FAIL: graph->Connect to MPCVR returned 0x%08lx\n",
                      static_cast<unsigned long>(connect));
