@@ -1,6 +1,7 @@
 // Drives the filter through a real DirectShow graph: fake upstream pin -> filter ->
 // recording sink. Covers connection, allocator negotiation, delivery, flush and EOS.
 #include "frc/filter.hpp"
+#include "frc/instance_registry.hpp"
 #include "frc/page_draft.hpp"
 #include "frc/timing.hpp"
 #include "ids.hpp"
@@ -15,6 +16,7 @@
 #include <future>
 #include <new>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -32,6 +34,19 @@ void check(HRESULT hr, const char *what) {
         std::fprintf(stderr, "FAIL: %s (0x%08lx)\n", what, static_cast<unsigned long>(hr));
         std::exit(1);
     }
+}
+
+void clearDirectory(const wchar_t *path) {
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((std::wstring(path) + L"\\*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                DeleteFileW((std::wstring(path) + L"\\" + data.cFileName).c_str());
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    RemoveDirectoryW(path);
 }
 
 struct Record {
@@ -1940,12 +1955,86 @@ void pageWindow() {
     control->Release();
     check(harness.filter->Stop(), "stop page window filter");
 }
+
+// CP-03: instances publish a handshake file that follows Apply and disappears
+// on destruction; dead instances can be pruned.
+void instanceRegistry() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    clearDirectory(L"pf-instances-test");
+    {
+        Harness first;
+        pfvr::IFrcControl *control = nullptr;
+        check(first.filter->QueryInterface(pfvr::frcControlId,
+                                           reinterpret_cast<void **>(&control)),
+              "registry control");
+        pfvr::FrcActiveV1 active{};
+        active.size = 0;
+        check(control->GetActive(&active), "registry active");
+        auto records = pfvr::listInstances();
+        require(records.size() == 1, "one instance file after construction");
+        require(records[0].pid == GetCurrentProcessId() &&
+                    records[0].instanceId == active.config.instanceId &&
+                    records[0].revision == active.revision,
+                "instance file matches the active config");
+
+        pfvr::FrcConfigV1 config = active.config;
+        config.size = sizeof(config);
+        config.instanceId = active.config.instanceId;
+        config.expectedRevision = active.revision;
+        config.radius = active.config.radius == 8 ? 7 : active.config.radius + 1;
+        pfvr::FrcValidationV1 validation{};
+        std::uint32_t preview = 0;
+        check(control->BeginPreview(&config, &validation, &preview), "registry preview");
+        pfvr::FrcApplyV1 applied{};
+        check(control->Apply(preview, &applied), "registry apply");
+        require(applied.ok == 1, "registry hot apply succeeds");
+        pfvr::FrcActiveV1 updated{};
+        updated.size = 0;
+        check(control->GetActive(&updated), "registry updated active");
+        records = pfvr::listInstances();
+        require(records.size() == 1 && records[0].revision == updated.revision,
+                "instance file follows the apply revision");
+
+        {
+            Harness second;
+            pfvr::IFrcControl *secondControl = nullptr;
+            check(second.filter->QueryInterface(pfvr::frcControlId,
+                                                reinterpret_cast<void **>(&secondControl)),
+                  "second registry control");
+            pfvr::FrcActiveV1 secondActive{};
+            secondActive.size = 0;
+            check(secondControl->GetActive(&secondActive), "second registry active");
+            const auto both = pfvr::listInstances();
+            require(both.size() == 2, "two instances are visible");
+            require(both[0].instanceId != both[1].instanceId, "instance ids are distinct");
+            secondControl->Release();
+            check(second.filter->Stop(), "stop second registry filter");
+        }
+        require(pfvr::listInstances().size() == 1, "destroyed instance file is removed");
+
+        pfvr::InstanceRecord dead{};
+        dead.pid = 999999;
+        dead.instanceId = 0xdeadbeef;
+        dead.revision = 7;
+        require(pfvr::writeInstance(dead), "dead instance record written");
+        require(pfvr::listInstances().size() == 2, "dead instance is listed");
+        require(pfvr::pruneInstances() >= 1, "dead instance is pruned");
+        require(pfvr::listInstances().size() == 1, "live instance survives pruning");
+        control->Release();
+        check(first.filter->Stop(), "stop registry filter");
+    }
+    require(pfvr::listInstances().empty(), "all instance files removed after destruction");
+    clearDirectory(L"pf-instances-test");
+}
 } // namespace
 
 int main() {
     check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "COM initialization");
     _putenv_s("POLARISFLOW_CONFIG_PATH", "pf-config-test.bin");
     DeleteFileW(L"pf-config-test.bin");
+    _putenv_s("POLARISFLOW_INSTANCE_DIR", "pf-instances-test");
+    clearDirectory(L"pf-instances-test");
     passthroughGraph();
     interpolationGraph();
     flushGraph();
@@ -1972,6 +2061,7 @@ int main() {
     persistence();
     pageDraftController();
     pageWindow();
+    instanceRegistry();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

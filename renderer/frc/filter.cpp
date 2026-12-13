@@ -6,6 +6,7 @@
 #include "frc/osd.hpp"
 #include "frc/osd_thread.hpp"
 #include "frc/page_draft.hpp"
+#include "frc/instance_registry.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -1039,6 +1040,7 @@ class Filter final : public IBaseFilter,
     void validateConfigLocked(const pfvr::FrcConfigV1 &config,
                               pfvr::FrcValidationV1 &result);
     bool rebuildPipelineLocked(const pfvr::FrcConfigV1 &config);
+    void publishInstance();
     void noteSynthesisFailure(const wchar_t *reason);
     std::mutex healthLock_;
     std::wstring failureReason_;
@@ -1585,6 +1587,7 @@ Filter::Filter() {
                      : savedOk           ? pfvr::frcSourceSaved
                                          : pfvr::frcSourceDefault;
     injectSynthesisFailure_ = std::getenv("POLARISFLOW_FRC_TEST_SYNTH_FAIL") != nullptr;
+    publishInstance();
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
     if (!input_ || !output_)
@@ -1592,6 +1595,7 @@ Filter::Filter() {
 }
 
 Filter::~Filter() {
+    pfvr::removeInstance(GetCurrentProcessId(), instanceId_);
 #ifdef PF_RENDERER_MODE
     if (osd_) {
         osd_->stop();
@@ -2663,6 +2667,7 @@ HRESULT Filter::Apply(std::uint32_t previewId, pfvr::FrcApplyV1 *result) {
     saved.radius = controlActive_.radius;
     saved.gpu = controlActive_.gpu;
     storeSavedConfig(saved);
+    publishInstance();
     previews_.erase(found);
     result->ok = 1;
     result->revision = controlRevision_;
@@ -2750,6 +2755,15 @@ HRESULT Filter::SaveForNextLaunch(const pfvr::FrcConfigV1 *config, pfvr::FrcAppl
     result->revision = saved.revision;
     wcscpy_s(result->reason, L"saved for next launch");
     return S_OK;
+}
+
+void Filter::publishInstance() {
+    pfvr::InstanceRecord record{};
+    record.pid = GetCurrentProcessId();
+    record.instanceId = instanceId_;
+    record.revision = controlRevision_;
+    record.qpcMs = diagNowMs();
+    pfvr::writeInstance(record);
 }
 
 HRESULT Filter::GetOsdState(pfvr::FrcOsdStateV1 *out) {
@@ -4044,6 +4058,7 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
 HRESULT Filter::Stop() {
     trace().add(traceStop, traceId_);
     diagAdd(diagStop);
+    pfvr::removeInstance(GetCurrentProcessId(), instanceId_);
     {
         std::lock_guard<std::mutex> lock(diagLock_);
         diagCloseSegmentLocked(8);
@@ -4089,6 +4104,7 @@ HRESULT Filter::Pause() {
 }
 
 HRESULT Filter::Run(REFERENCE_TIME tStart) {
+    publishInstance();
     stalled_ = false;
     flushing_ = false;
     trace().add(traceRun, traceId_, tStart);
