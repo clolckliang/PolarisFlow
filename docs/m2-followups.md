@@ -83,3 +83,4 @@
 - **Codex 只读复审**（2026-12-13）确认 78c466d 的流时间修复正确，但判定 AV-05 不能通过：逐事件 P95 仍高于 16.68 ms，事件身份/音频包时间/抓取时刻尚未校准。复审指出的边界缺陷已修（`c0e981b`）：透传等待后代次复查、旧代次交付不污染新段、Flush 后不重新 Run 仍保留降级节拍、第三次 VFR 降级与 EOS、段内单帧缺戳、pending 内存上限、拒收后 EOS。
 - **结论**：系统性延迟约 1–3 ms 且拖动前后不漂移，但测量链路精度不足以按任务书字面判据通过；AV-05 保持“待实测”，OSD-01～05 不启动。下一步按复审建议改用 PresentMon/ETW 与原生 WASAPI 包 QPC 建立可校准时间轴。
 - **复审遗留（未修，按优先级）**：① 变速 `due/rate` 可能与上游已按 rate 打戳的 PTS 重复缩放，需 0.5×/2× 实播抓 PTS 验证；② `late` 是 pace 退出晚点，不等于 Receive 前晚点，且日志已截断到 ms；③ Trace 固定 8192 条，约 31 s 即溢出，30 min 观察需要分段/低频聚合；④ pending 超限降级后零基准不会在后续有效 PTS 时恢复；⑤ 输入 `IsPreroll`/`IsDiscontinuity` 只进日志，未参与配对与输出标志决策；⑥ 换钟时 `clock_` 裸指针生命周期与 `pace` 并发。
+- **测量升级进展**：wrapper 已加 `present`（QPC+Y 均值+PTS）与 `Receive` QPC；本机 PresentMon 与 loopback 已接入（`tools/pm_av_compare.py`）。当前 PresentMon 行数约为交付帧数 2 倍，帧身份未对齐，因此新数字暂不作为结论；下一步按交换链/帧身份校准后再跑矩阵与长播。

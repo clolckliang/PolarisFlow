@@ -107,6 +107,26 @@ Codex 只读复审复算了四份原始 JSON，发现两种模式的亮度采样
 
 复审同时指出的边界缺陷已修复（提交 `c0e981b`）：透传等待后代次复查、旧代次交付不得改写新段标志、Flush 后不重新 Run 仍保留降级节拍、第三次 VFR 降级直接透传且 EOS 不再补旧尾帧、段内单帧缺戳不误判断点、pending 上限从 240 帧降到 32 帧、拒收后的 EOS 不再交付。另修正：AV-04 的跳变测试实际是 0.2 s（`416667 → 2416667`），不是文档原先写的 2 s。
 
+### 3.6 PresentMon + QPC 管线（已接通，配对待校准）
+
+按复审建议补了两处观测，代码在 `POLARISFLOW_FRC_DEBUG=1` 下生效：
+
+- wrapper 每交付一帧写 `present` 事件：`QPC(ms) + Y 均值 + 输出 PTS`，用于识别白闪帧；
+- `Receive` 前后记录 QPC，实测 MPCVR 的 `Receive` 中位 0.59 ms、P95 8.25 ms、最大 536 ms——多数异步，少数等待，不能把 `Receive` 当作显示时刻。
+
+本机已有 PresentMon（`C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe`），可输出 `CPUStartQPCTime`、`DisplayLatency` 等字段；Python `perf_counter` 与 QPC 实测只差 7.5 µs，loopback 音频可直接换算到 QPC。联合采集一次 20 s：
+
+| 模式 | wrapper presents | PresentMon 行数 | 白闪 | 蜂鸣 |
+| --- | ---: | ---: | ---: | ---: |
+| 插帧 | 1206 | 2098 | 12 | 10 |
+| 透传 | 491 | 2114 | 12 | 11 |
+
+PresentMon 行数约为交付帧数的 2 倍（混入播放器 UI/合成呈现），最近邻匹配还不能保证帧身份，因此**暂不引用**由此得到的偏差数字。`tools/pm_av_compare.py` 已固化这套分析，下一步需要：
+
+1. 识别真正的视频交换链（按 `SwapChainAddress`/`PresentRuntime`/`PresentMode` 分组或去重 1 ms 内的同一 Present）；
+2. 用 wrapper 的 QPC 与 PTS 建立帧身份（而不是仅按时间最近）；
+3. 校准音频起点后，再对透传/插帧各跑稳态与四类拖动。
+
 ## 4. 复现脚本（构建目录，未入库）
 
 - `build-frc/capture_audio.py`：loopback 录音并写 `epoch`。

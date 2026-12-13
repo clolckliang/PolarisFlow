@@ -66,13 +66,16 @@ def send_key(vk):
 
 
 def main():
-    seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20.0
+    args = list(sys.argv[1:])
+    output = "sync_probe.json"
+    if args and args[-1].endswith(".json"):
+        output = args.pop()
+    seconds = float(args[0]) if args else 20.0
     schedule = []
-    if len(sys.argv) > 2 and sys.argv[2]:
-        for item in sys.argv[2].split(","):
+    if len(args) > 1 and args[1]:
+        for item in args[1].split(","):
             when, action = item.split(":")
             schedule.append((float(when), action.upper()))
-    output = sys.argv[3] if len(sys.argv) > 3 else "sync_probe.json"
 
     hwnd = find_window()
     if not hwnd:

@@ -56,6 +56,7 @@ enum TraceCode : int {
     tracePace,
     traceDeliver,
     traceReceive,
+    tracePresent,
     traceLate,
     traceStop,
     traceEndOfStream,
@@ -103,6 +104,7 @@ const wchar_t *traceName(int code) {
     case tracePace: return L"pace";
     case traceDeliver: return L"deliver";
     case traceReceive: return L"receive";
+    case tracePresent: return L"present";
     case traceLate: return L"late";
     case traceStop: return L"stop";
     case traceEndOfStream: return L"eos";
@@ -113,6 +115,17 @@ const wchar_t *traceName(int code) {
 Trace &trace() {
     static Trace instance;
     return instance;
+}
+
+// Coarse luma sample of an NV12 frame: 64 evenly spaced Y bytes.
+long long lumaMean(View bytes) {
+    if (bytes.size() < 1024)
+        return 0;
+    const std::size_t step = bytes.size() / 64;
+    long long sum = 0;
+    for (std::size_t i = 0; i < 64; ++i)
+        sum += bytes[i * step];
+    return sum / 64;
 }
 
 void Trace::flush() {
@@ -1211,8 +1224,20 @@ SinkResult OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME e
 #ifdef PF_RENDERER_MODE
         sample->SetMediaType(const_cast<AM_MEDIA_TYPE *>(owner()->accepted()));
 #endif
+        LARGE_INTEGER before{}, after{}, frequency{};
+        QueryPerformanceCounter(&before);
         hr = sink_->Receive(sample);
-        trace().add(traceReceive, owner()->traceId(), hr, start, end);
+        QueryPerformanceCounter(&after);
+        QueryPerformanceFrequency(&frequency);
+        const long long micros =
+            frequency.QuadPart ? (after.QuadPart - before.QuadPart) * 1000000 / frequency.QuadPart
+                               : 0;
+        trace().add(traceReceive, owner()->traceId(), hr, micros, start);
+        if (trace().enabled()) {
+            const long long qpcMs =
+                frequency.QuadPart ? before.QuadPart * 1000 / frequency.QuadPart : 0;
+            trace().add(tracePresent, owner()->traceId(), qpcMs, lumaMean(bytes), start);
+        }
         if (FAILED(hr) && !deliveryLogged_) {
             noteConnect(L"downstream Receive", hr);
             deliveryLogged_ = true;
@@ -1243,8 +1268,24 @@ SinkResult OutputPin::forward(IMediaSample *sample, std::uint64_t gen) {
     if (owner()->cancelled(gen))
         return SinkResult::Cancelled;
     sample->AddRef();
+    LARGE_INTEGER before{}, after{}, frequency{};
+    QueryPerformanceCounter(&before);
     const HRESULT hr = sink_->Receive(sample);
-    trace().add(traceReceive, owner()->traceId(), hr);
+    QueryPerformanceCounter(&after);
+    QueryPerformanceFrequency(&frequency);
+    const long long micros =
+        frequency.QuadPart ? (after.QuadPart - before.QuadPart) * 1000000 / frequency.QuadPart : 0;
+    trace().add(traceReceive, owner()->traceId(), hr, micros);
+    if (trace().enabled()) {
+        BYTE *data = nullptr;
+        long length = 0;
+        if (SUCCEEDED(sample->GetPointer(&data)) && data)
+            length = sample->GetActualDataLength();
+        const long long qpcMs =
+            frequency.QuadPart ? before.QuadPart * 1000 / frequency.QuadPart : 0;
+        trace().add(tracePresent, owner()->traceId(), qpcMs, lumaMean(View(data, std::size_t(length))),
+                    0);
+    }
     sample->Release();
     if (hr == S_OK)
         return SinkResult::Delivered;
@@ -2518,3 +2559,5 @@ HRESULT createPage(REFIID iid, void **out) {
     return hr;
 }
 } // namespace pfvr
+
+
