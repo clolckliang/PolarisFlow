@@ -111,7 +111,7 @@ CfL / KrigBilateral 用亮度引导色度，成本低、对彩边和彩色文字
 | M2 | 滤镜骨架 | `PolarisFlowFRC.ax`（sysmem NV12）、`PolarisFlowRenderer.ax`（渲染器包装）、复用 `Cadence`、flush/seek、透传、[安装与检查脚本](../tools/install_frc.ps1) | 图级测试（真实 `IGraphBuilder`）：24→60、时间戳、flush、EOS 通过；**2026-12-13 PotPlayer 实播通过**（渲染器包装、24→60、Vulkan、零丢帧），seek 时间戳与窗口 resize 已修，记录见 [validation.md](validation.md) §6 | 3–5 天（已完成） |
 | M3 | 零拷贝 | DXVA2/D3D11 分配器、Vulkan 外部内存、回退路径 | 无整帧往返；两路径哈希一致。滤镜已在 GPU 上跑（系统内存帧，CPU/Vulkan 输出一致），差值只剩传输 | 5–8 天 |
 | M4 | 实机实时化 | RX 590 分段计时、pyramid `pair` 优化 | interval p95 ≤ 41.67 ms（1080p 24→60） | 5–8 天 |
-| M5 | 画质：遮挡与切镜 | 一致性约束 + 邻块/父层预测器、overlap 窗、发散型遮挡 mask、切镜运动一致性判据 | bikes ≥ 27.9 dB（差 MVU < 0.5），四组不退化。**G2 初步结论**：差距主要来自搜索架构而非遮挡后处理（validation §5.3–5.4）；MVUtensils 的完整对照与推进顺序见 [mvu-notes](mvu-notes.md) | 8–12 天（进行中） |
+| M5 | 画质：遮挡与切镜 | 一致性约束 + 邻块/父层预测器、overlap 窗、发散型遮挡 mask、切镜运动一致性判据 | bikes ≥ 27.9 dB（差 MVU < 0.5），四组不退化。**G2 初步结论**：差距主要来自搜索架构而非遮挡后处理（validation §5.3–5.4）；MVUtensils 的完整对照与推进顺序见 [mvu-notes](mvu-notes.md)。**2026-12-13 收尾**：安全上限 27.615（层级两层 = pyramid），27.9 未达成；宽粗层可到 28.5 但真实素材退化、flicker 变差，实验开关默认关闭，结论见 validation §5.8 | 8–12 天（已收尾） |
 | M6 | 神经融合（门控） | 候选生成、480×270 权重网络、Vulkan 推理 | ≤ 2 ms/帧；稳定 +0.3 dB 或消除伪影 | 10–15 天 |
 | M7 | 色度与 4K 链路 | CfL（+ 可选 KrigBilateral）、4K 输出验证 | UV PSNR 提升且彩边主观改善 | 5–8 天 |
 | M8 | 发布工程 | 安装/卸载、属性页、诊断、许可证、文档 | 干净机器安装→播放→卸载全流程 | 5–8 天 |

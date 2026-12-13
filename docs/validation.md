@@ -252,6 +252,22 @@ python tools/real_eval.py "D:\path\to\movie.mkv" --start 400
 
 默认关闭：它只改变被直方图判为切镜的帧对，对正常片段无 PSNR 影响；真实素材上的误判/漏判率尚未统计，打开前应先在长片段上观察。
 
+### 5.8 M5 验收结论：bikes 目标未安全达成
+
+M5 的验收口径是 bikes ≥ 27.9 dB（与 MVU 差距 < 0.5），同时四组样片不退化。汇总本轮所有配置（320×180、balanced）：
+
+| 配置 | BBB | bikes | 真实素材 / flicker |
+| --- | ---: | ---: | --- |
+| 默认 r6 | 34.127 | 27.020 | 基线 |
+| pyramid / 层级两层 r4 | 35.346 | 27.615 | 5/6 段 Y 正收益，flicker +0.01～0.02 |
+| 层级单层 + CRADIUS8 + window | 35.540 | 27.853 | 未单独测 |
+| 层级两层 + CRADIUS8 + window | 35.566 | 27.892 | 未单独测（CRADIUS9 见下） |
+| 层级两层 + CRADIUS9～12 | 35.48～35.57 | 28.43～28.57 | 3/6 段退化，flicker +0.006～0.034 |
+
+结论：**bikes 27.9 没有在“四组不退化 + 真实素材不退化 + flicker 不恶化”的条件下达成**。27.615（层级两层，等价 pyramid）是当前安全上限；27.89 只差 0.008 但依赖 1/2 层更宽半径，真实素材与 flicker 未验证；28.4+ 依赖长程粗层匹配，已证实在真实内容上不可靠。
+
+保留的实验开关（默认关闭）：`POLARISFLOW_EXP_HIER`/`_LIMIT`/`_SCALES`/`_CRADIUS`、`POLARISFLOW_EXP_WINDOW`、`POLARISFLOW_FRC_MVU*`。真正要继续缩小差距，需要把 MVU 的一致性代价/预测器搬进 Vulkan 着色器（mvu-06 已有单次提交多尺度与 GPU merge 基础设施），或引入 M6 门控网络；两者都不是本轮可安全默认的改动。
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。
