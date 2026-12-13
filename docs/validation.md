@@ -304,6 +304,19 @@ M5 的验收口径是 bikes ≥ 27.9 dB（与 MVU 差距 < 0.5），同时四组
 
 除 BBB 的 UV +0.046 外全部持平或 −0.01 内，画质没有提升；GPU 着色器未实现 pel=4（需要同步重写细化分支与 parity），因此不值得移植。代码已全部回退，只保留“merge 的 fine-pel 乘法”这一发现，供将来真正需要 pel≠2 时参考。
 
+### 5.11 4K 离线链路（M7）
+
+用 3 帧 3840×2160 NV12 合成平移（`build-frc/pan4k.nv12`，37 MB）验证离线转换器的 4K 输入/输出：
+
+| 配置 | 结果 |
+| --- | --- |
+| radius 1，CPU | 5.1 s / 3 帧，8 帧输出 |
+| radius 1，Vulkan | 0.57 s，SHA-256 与 CPU **完全一致** |
+| radius 4，Vulkan | pair p50 43.3 ms、synthesis 24.5 ms（interval ≈68 ms） |
+| radius 4 + 层级单层，Vulkan | pair p50 87.3 ms、synthesis 26.2 ms，无缓冲上限错误 |
+
+结论：转换器在 4K 尺寸下工作正常（未触及 `maxStorageBufferRange`），CPU/Vulkan 逐字节一致；但**原生 4K 插帧在核显上不实时**（interval 约为 24→60 预算 41.67 ms 的 1.6 倍），与“4K 指显示输出”的路线一致——4K 显示应由 MPCVR 缩放实现，原生 4K 插帧需 RX 590/更强 GPU 另行验证。渲染器侧的 4K 显示输出仍待实机确认。
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。
