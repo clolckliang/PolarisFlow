@@ -8,7 +8,9 @@
 #include "polaris/vulkan.hpp"
 #endif
 #include <atomic>
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dvdmedia.h>
@@ -34,6 +36,105 @@ constexpr wchar_t filterName[] = L"MPC Video Renderer";
 constexpr wchar_t filterName[] = L"PolarisFlow FRC";
 #endif
 std::atomic<long> live{0};
+
+// Debug-only event recorder for audio/video sync work. The stream thread only
+// appends to a fixed ring buffer; the file is written on Stop/EOS/teardown.
+// Enabled with POLARISFLOW_FRC_DEBUG=1 so release playback pays nothing.
+namespace {
+enum TraceCode : int {
+    traceRun = 1,
+    traceClock,
+    traceBeginFlush,
+    traceEndFlush,
+    traceSegment,
+    traceSample,
+    tracePace,
+    traceDeliver,
+    traceReceive,
+    traceStop,
+    traceEndOfStream,
+};
+struct TraceEvent {
+    int code = 0;
+    long long a = 0, b = 0, c = 0, d = 0;
+};
+class Trace {
+    static constexpr unsigned capacity = 8192;
+    std::atomic<unsigned> count_{0};
+    std::atomic<unsigned> dropped_{0};
+    std::atomic<unsigned> instances_{0};
+    TraceEvent events_[capacity];
+    bool enabled_ = false;
+
+  public:
+    Trace() {
+        const char *env = std::getenv("POLARISFLOW_FRC_DEBUG");
+        enabled_ = env && *env && *env != '0';
+    }
+    bool enabled() const { return enabled_; }
+    unsigned nextInstance() { return ++instances_; }
+    void add(int code, long long a = 0, long long b = 0, long long c = 0, long long d = 0) {
+        if (!enabled_)
+            return;
+        const unsigned index = count_.fetch_add(1);
+        if (index >= capacity) {
+            ++dropped_;
+            return;
+        }
+        events_[index] = TraceEvent{code, a, b, c, d};
+    }
+    void flush();
+};
+
+const wchar_t *traceName(int code) {
+    switch (code) {
+    case traceRun: return L"run";
+    case traceClock: return L"clock";
+    case traceBeginFlush: return L"begin_flush";
+    case traceEndFlush: return L"end_flush";
+    case traceSegment: return L"segment";
+    case traceSample: return L"sample";
+    case tracePace: return L"pace";
+    case traceDeliver: return L"deliver";
+    case traceReceive: return L"receive";
+    case traceStop: return L"stop";
+    case traceEndOfStream: return L"eos";
+    default: return L"other";
+    }
+}
+
+Trace &trace() {
+    static Trace instance;
+    return instance;
+}
+
+void Trace::flush() {
+    if (!enabled_)
+        return;
+    wchar_t path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    StringCchCatW(path, MAX_PATH, L"PolarisFlowFRC-sync.log");
+    FILE *stream = nullptr;
+    if (_wfopen_s(&stream, path, L"a, ccs=UTF-8") != 0 || !stream)
+        return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::fwprintf(stream, L"# session %04u-%02u-%02u %02u:%02u:%02u pid=%lu events=%u dropped=%u\n",
+                  now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+                  static_cast<unsigned long>(GetCurrentProcessId()), count_.load(),
+                  dropped_.load());
+    const unsigned total = std::min(count_.load(), capacity);
+    for (unsigned i = 0; i < total; ++i) {
+        const TraceEvent &event = events_[i];
+        std::fwprintf(stream, L"%ls %lld %lld %lld %lld %lld\n", traceName(event.code), event.a,
+                      event.b, event.c, event.d, static_cast<long long>(i));
+    }
+    std::fclose(stream);
+    count_ = 0;
+    dropped_ = 0;
+}
+} // namespace
 
 std::wstring widen(const char *text) {
     if (!text)
@@ -572,6 +673,7 @@ class Filter final : public IBaseFilter {
 
     InputPin *input() const { return input_; }
     OutputPin *output() const { return output_; }
+    unsigned traceId() const { return traceId_; }
     // A renderer exposes its input pin only; the output pin feeds MPC-VR and is
     // deliberately invisible to the player's graph builder.
     int pinCount() const {
@@ -643,6 +745,8 @@ class Filter final : public IBaseFilter {
     bool flushing_ = false;
     bool enabled_ = false;
     std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
+    unsigned traceId_ = 0;
+    long long sampleIndex_ = 0;
     std::uint64_t milestone_ = 120;
 };
 
@@ -1015,6 +1119,7 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
         }
     }
 #endif
+    trace().add(traceDeliver, owner()->traceId(), start, end);
     if (!allocator_ || !sink_)
         return VFW_E_NOT_CONNECTED;
     IMediaSample *sample = nullptr;
@@ -1056,6 +1161,7 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
         sample->SetMediaType(const_cast<AM_MEDIA_TYPE *>(owner()->accepted()));
 #endif
         hr = sink_->Receive(sample);
+        trace().add(traceReceive, owner()->traceId(), hr, start, end);
         if (FAILED(hr) && !deliveryLogged_) {
             noteConnect(L"downstream Receive", hr);
             deliveryLogged_ = true;
@@ -1070,6 +1176,7 @@ HRESULT OutputPin::forward(IMediaSample *sample) {
         return VFW_E_NOT_CONNECTED;
     sample->AddRef();
     const HRESULT hr = sink_->Receive(sample);
+    trace().add(traceReceive, owner()->traceId(), hr);
     sample->Release();
     return hr;
 }
@@ -1078,6 +1185,7 @@ HRESULT OutputPin::forward(IMediaSample *sample) {
 
 Filter::Filter() {
     ++live;
+    traceId_ = trace().nextInstance();
     char flag[8]{};
     size_t needed = 0;
     if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC") == 0 && flag[0] == '1')
@@ -1579,17 +1687,29 @@ void Filter::pace(REFERENCE_TIME media) {
         hasBase_ = true;
     }
     REFERENCE_TIME due = clockBase_ + (media - mediaBase_);
-    for (;;) {
-        if (!pacing_.load() || state_ != State_Running)
-            return;
+    REFERENCE_TIME began = 0;
+    clock_->GetTime(&began);
+    auto finish = [&] {
         REFERENCE_TIME now = 0;
         clock_->GetTime(&now);
-        if (now >= due)
+        trace().add(tracePace, traceId_, media, due, (now - began) / 10000);
+    };
+    for (;;) {
+        if (!pacing_.load() || state_ != State_Running) {
+            finish();
             return;
+        }
+        REFERENCE_TIME now = 0;
+        clock_->GetTime(&now);
+        if (now >= due) {
+            finish();
+            return;
+        }
         // A seek or a long stall should not make us sleep through the gap.
         if (due - now > 5000000) {
             clockBase_ = now;
             mediaBase_ = media;
+            finish();
             return;
         }
         DWORD millis = DWORD((due - now) / 10000);
@@ -1776,6 +1896,19 @@ void Filter::logProgress() {
 }
 
 HRESULT Filter::onSample(IMediaSample *sample) {
+    if (trace().enabled()) {
+        REFERENCE_TIME start = 0, stop = 0;
+        const HRESULT got = sample->GetTime(&start, &stop);
+        int flags = 0;
+        if (sample->IsDiscontinuity() == S_OK)
+            flags |= 1;
+        if (sample->IsPreroll() == S_OK)
+            flags |= 2;
+        if (sample->IsSyncPoint() == S_OK)
+            flags |= 4;
+        const long long packed = (sampleIndex_++) | (static_cast<long long>(flags) << 32);
+        trace().add(traceSample, traceId_, packed, got, start);
+    }
     if (flushing_ || !format_.valid)
         return S_FALSE;
 #ifdef PF_RENDERER_MODE
@@ -1848,6 +1981,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
 }
 
 HRESULT Filter::onEndOfStream() {
+    trace().add(traceEndOfStream, traceId_);
     if (pipeline_ && enabled_ && !flushing_) {
         const REFERENCE_TIME span = duration();
         pipeline_->end([&](const frc::Slot &slot, View frame) {
@@ -1859,10 +1993,12 @@ HRESULT Filter::onEndOfStream() {
         });
     }
     IPin *peer = output_->peer();
+    trace().flush();
     return peer ? peer->EndOfStream() : S_OK;
 }
 
 void Filter::onFlush(bool begin) {
+    trace().add(begin ? traceBeginFlush : traceEndFlush, traceId_);
     flushing_ = begin;
     if (begin)
         baseKnown_ = false;
@@ -1873,6 +2009,7 @@ void Filter::onFlush(bool begin) {
 }
 
 void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
+    trace().add(traceSegment, traceId_, start, stop, static_cast<long long>(rate * 1000.0));
     {
         wchar_t line[128]{};
         StringCchPrintfW(line, 128, L"segment: start=%lld stop=%lld",
@@ -1890,6 +2027,7 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
 }
 
 HRESULT Filter::Stop() {
+    trace().add(traceStop, traceId_);
     state_ = State_Stopped;
     baseKnown_ = false;
     if (pipeline_)
@@ -1900,6 +2038,7 @@ HRESULT Filter::Stop() {
     forwardState(State_Stopped);
     pacing_ = false;
 #endif
+    trace().flush();
     return S_OK;
 }
 
@@ -1914,7 +2053,8 @@ HRESULT Filter::Pause() {
     return S_OK;
 }
 
-HRESULT Filter::Run(REFERENCE_TIME) {
+HRESULT Filter::Run(REFERENCE_TIME tStart) {
+    trace().add(traceRun, traceId_, tStart);
     state_ = State_Running;
     if (output_)
         output_->beginStream();
@@ -1939,6 +2079,7 @@ HRESULT Filter::SetSyncSource(IReferenceClock *clock) {
     if (clock_)
         clock_->Release();
     clock_ = clock;
+    trace().add(traceClock, traceId_, clock ? 1 : 0);
 #ifdef PF_RENDERER_MODE
     if (std::getenv("POLARISFLOW_FRC_INNER_CLOCK") && SUCCEEDED(ensureInner())) {
         IMediaFilter *media = nullptr;

@@ -29,3 +29,20 @@
 - Codex 只做只读分析，输出到 `build-frc/codex-*.md`；不改仓库文件。
 - 我负责代码修改、测试与提交；Codex 的结论我先复核再落地。
 - 每个任务完成后更新本文件的「状态」。
+
+## A 音画同步（AV 任务，2026-12-13 起）
+
+任务清单来自 `build-frc/codex-deepseek-tasks.md`（构建目录，清理前结论回写这里）。按 AV-01 → AV-05 顺序执行，AV-05 通过前 OSD 不启动。
+
+### AV-01 基线与可重复测试（已完成）
+
+- **同图拖动测试**：`tests/filter_graph_io.cpp` 新增 `segmentSwitch`，一条图内走 `A → BeginFlush → EndFlush → NewSegment → B → EOS`，A 段 luma 64、B 段 luma 192，覆盖前跳（4 s）、回跳（1 s）、无 NewSegment 刷新、段起点 4 s 配首 PTS 0 与非零。断言：两段都产出、像素不跨段、前跳从新段首 PTS 起算、回跳跟随新 PTS、无 NewSegment 时按首样本 PTS 锚定；段起点与样本 PTS 不一致的用例记录当前行为，最终策略留给 AV-04。
+- **调试事件记录**：`POLARISFLOW_FRC_DEBUG=1` 时 `renderer/frc/filter.cpp` 用固定 8192 条环形缓冲记录事件，在 EOS/Stop 时一次性写入 `%TEMP%\PolarisFlowFRC-sync.log`；流线程不做文件 I/O，默认关闭无开销。事件与字段（`code a b c d`）：
+  - `run a=实例 b=tStart`；`clock a=实例 b=有无时钟`
+  - `begin_flush`/`end_flush`、`segment a=start b=stop c=rate×1000`
+  - `sample a=实例 b=(序号 | 标志<<32，bit0 discontinuity/bit1 preroll/bit2 sync) c=GetTime 结果 d=PTS`
+  - `pace a=实例 b=media c=due d=实际等待 ms`
+  - `deliver a=start b=end`；`receive a=HRESULT b=start c=end`（透传只记 HRESULT）
+  - `stop`、`eos`
+- **验收**：输入时间异常看 `sample`（`c≠0` 或 PTS 回跳）、等待过久看 `pace.d`（接近 5 ms 的循环或负等待）、下游拒收看 `receive.a`（`S_FALSE`/失败）。未接入音频测量，音画差字段标“未知/待实测”。
+- 复现：`$env:POLARISFLOW_FRC_DEBUG='1'; .\build-frc\renderer\frc\Release\pf-frc-io-check.exe`，随后查看 sync 日志。

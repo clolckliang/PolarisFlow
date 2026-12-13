@@ -823,6 +823,125 @@ void tenBitPassthrough() {
     for (std::size_t i = 0; i < recorder.records.size(); ++i)
         require(recorder.records[i].data == wideFrame(int(i)), "10-bit keeps frame bytes");
 }
+
+struct SegmentPlan {
+    bool newSegment = true;
+    REFERENCE_TIME segmentStart = 40000000;
+    REFERENCE_TIME firstPts = 40000000;
+};
+
+std::vector<Byte> flatFrame(Byte value) {
+    return std::vector<Byte>(std::size_t(320) * 180 * 3 / 2, value);
+}
+
+// Drives A -> BeginFlush -> EndFlush -> [NewSegment] -> B -> EOS in one graph.
+// A frames are luma 64, B frames luma 192, so segment membership stays visible
+// even through the interpolation blend.
+Recorder segmentRun(const SegmentPlan &plan) {
+    Recorder recorder;
+    IGraphBuilder *graph = nullptr;
+    check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
+                           reinterpret_cast<void **>(&graph)),
+          "segment graph");
+    IBaseFilter *filter = nullptr;
+    check(pfvr::createFilter(IID_IBaseFilter, reinterpret_cast<void **>(&filter)),
+          "create segment filter");
+    auto *sink = new SinkFilter(&recorder);
+    check(graph->AddFilter(filter, L"frc"), "add segment filter");
+    check(graph->AddFilter(sink, L"sink"), "add segment sink");
+
+    VIDEOINFOHEADER header{};
+    AM_MEDIA_TYPE type = mediaType(header);
+    IPin *output = nullptr;
+    IPin *input = nullptr;
+    IPin *sinkPin = nullptr;
+    check(filter->FindPin(L"Output", &output), "segment output pin");
+    check(filter->FindPin(L"Input", &input), "segment input pin");
+    check(sink->FindPin(L"In", &sinkPin), "segment sink pin");
+    check(graph->ConnectDirect(output, sinkPin, &type), "connect segment sink");
+    UpstreamPin upstream;
+    check(input->Connect(&upstream, &type), "connect segment upstream");
+    IMemInputPin *memory = nullptr;
+    check(input->QueryInterface(IID_IMemInputPin, reinterpret_cast<void **>(&memory)),
+          "segment allocator interface");
+
+    const auto push = [&](Byte value, REFERENCE_TIME start) {
+        auto *sample = new Sample;
+        sample->buffer = flatFrame(value);
+        sample->actual = long(sample->buffer.size());
+        sample->start = start;
+        sample->stop = start + 416667;
+        check(memory->Receive(sample), "deliver a segment frame");
+        sample->Release();
+    };
+    for (int i = 0; i < 4; ++i)
+        push(64, REFERENCE_TIME(i) * 416667);
+    check(input->BeginFlush(), "begin segment flush");
+    check(input->EndFlush(), "end segment flush");
+    if (plan.newSegment)
+        check(input->NewSegment(plan.segmentStart, plan.segmentStart + 10000000, 1.0),
+              "new segment");
+    for (int i = 0; i < 4; ++i)
+        push(192, plan.firstPts + REFERENCE_TIME(i) * 416667);
+    check(input->EndOfStream(), "segment end of stream");
+
+    memory->Release();
+    input->Release();
+    output->Release();
+    sinkPin->Release();
+    filter->Release();
+    sink->Release();
+    graph->Release();
+    return recorder;
+}
+
+// First record index belonging to segment B (luma 192) and the boundary checks.
+std::size_t segmentBoundary(const Recorder &recorder) {
+    std::size_t boundary = 0;
+    while (boundary < recorder.records.size() && recorder.records[boundary].data[0] < 128)
+        ++boundary;
+    require(boundary > 0 && boundary < recorder.records.size(),
+            "both segments produced frames");
+    for (std::size_t i = 0; i < boundary; ++i)
+        require(recorder.records[i].data[0] == 64, "segment A keeps its pixels");
+    for (std::size_t i = boundary; i < recorder.records.size(); ++i)
+        require(recorder.records[i].data[0] == 192, "segment B keeps its pixels");
+    return boundary;
+}
+
+void segmentSwitch() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+
+    // Forward seek: declared segment start and first sample PTS agree.
+    const auto forward = segmentRun({true, 40000000, 40000000});
+    const std::size_t forwardBoundary = segmentBoundary(forward);
+    require(forward.records[forwardBoundary].start == 40000000,
+            "forward seek starts at the new segment's first PTS");
+    for (std::size_t i = 0; i < forwardBoundary; ++i)
+        require(forward.records[i].start < 40000000, "no A frame lands in the B segment");
+    for (std::size_t i = forwardBoundary; i < forward.records.size(); ++i)
+        require(forward.records[i].start >= 40000000, "no B frame lands in the A segment");
+
+    // Backward seek: the timeline restarts below the previous segment.
+    const auto backward = segmentRun({true, 10000000, 10000000});
+    const std::size_t backwardBoundary = segmentBoundary(backward);
+    require(backward.records[backwardBoundary].start == 10000000,
+            "backward seek follows the new first PTS");
+
+    // Flush without NewSegment still anchors to the first B sample.
+    const auto plain = segmentRun({false, 0, 40000000});
+    const std::size_t plainBoundary = segmentBoundary(plain);
+    require(plain.records[plainBoundary].start == 40000000,
+            "flush without NewSegment anchors to the first sample");
+
+    // Declared segment start 4 s but samples restart at 0: current behaviour
+    // follows the sample PTS; AV-04 decides the final policy.
+    const auto zero = segmentRun({true, 40000000, 0});
+    const std::size_t zeroBoundary = segmentBoundary(zero);
+    require(zero.records[zeroBoundary].start == 0,
+            "segment start without matching sample PTS is recorded as-is");
+}
 } // namespace
 
 int main() {
@@ -834,6 +953,7 @@ int main() {
     paddedInput();
     seekOffset();
     tenBitPassthrough();
+    segmentSwitch();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");
