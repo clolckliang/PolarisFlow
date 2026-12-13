@@ -1,0 +1,77 @@
+# PolarisFlowFRC.ax 实播接入
+
+把插帧滤镜接进 PotPlayer + MPCVR 的完整步骤。滤镜只做插帧，缩放、色彩、字幕和 4K 输出仍由 MPCVR 负责；它不会替换或覆盖已安装的渲染器。
+
+## 1. 构建与安装
+
+```powershell
+# 普通终端：构建两个配置并跑全部测试
+.\tools\run_tests.ps1 -Filter
+
+# 管理员 PowerShell：注册滤镜
+.\tools\install_frc.ps1 -Register
+```
+
+`install_frc.ps1` 会检查文件、四个 COM 导出、CLSID 与滤镜登记，并报告 MPCVR / PotPlayer 是否存在。不带参数运行时只检查、不改注册表。若该 CLSID 已指向另一个目录的副本，脚本会拒绝覆盖，要求先卸载旧副本。
+
+## 2. 播放器添加外部滤镜
+
+1. PotPlayer → 选项 → 滤镜 → **视频滤镜**（部分版本在「全局滤镜」）→ 添加外部滤镜。
+2. 选择 `build-frc\renderer\frc\Release\PolarisFlowFRC.ax`，勾选启用。
+3. 打开视频后右键 → 滤镜，确认列表里有 **PolarisFlow FRC**；没有则说明滤镜没有进入图。
+
+滤镜注册为 `MERIT_DO_NOT_USE`，不会被自动插入，必须像上面这样显式选择。
+
+## 3. 关掉硬件加速
+
+第一次验证必须把完美解码的**硬件加速改成「无」**（或让 LAV 视频解码器输出系统内存 NV12）。D3D11 硬解送来的样本是纹理，当前版本的滤镜只处理系统内存帧，会直接透传。
+
+## 4. 开启插帧
+
+在启动播放器的同一个终端里设置环境变量：
+
+```powershell
+$env:POLARISFLOW_FRC = '1'
+& 'C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe'
+```
+
+不设置时滤镜完全透传，播放器行为与未安装时一致。排查时可用 `$env:POLARISFLOW_FRC_GPU = '0'` 强制 CPU 后端。
+
+## 5. 验证
+
+右键 → 滤镜 → PolarisFlow FRC → 属性，属性页会显示：
+
+| 字段 | 期望 |
+| --- | --- |
+| Interpolation | `on` |
+| Backend | `vulkan`（或 `cpu (...)` 并附回退原因） |
+| Rate | 源帧率 → 目标帧率，例如 `24/1 -> 60/1` |
+| Frames in / out | 出帧约为进帧的 2.5 倍（24 → 60） |
+| dropped | 0 |
+
+观感上，24 fps 片源在 60 Hz 屏幕上应明显更平滑；切换 `POLARISFLOW_FRC` 做 A/B 即可对照。
+
+## 6. 回滚
+
+```powershell
+# 播放器里取消勾选或移除该外部滤镜
+# 管理员 PowerShell：
+.\tools\install_frc.ps1 -Unregister
+```
+
+## 7. 故障排查
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 黑屏或无法起播 | 滤镜被当成渲染器，或被插在渲染器之后 | 只作为视频滤镜使用，MPCVR 仍是渲染器 |
+| 帧率不变、计数为 0 | 外部滤镜未启用、硬件加速仍开着、`POLARISFLOW_FRC` 未设置 | 逐项核对第 2–4 节 |
+| Backend 显示 `cpu (...)` | 设备不可用，或构建时没开 `PF_VULKAN` | 读回退原因；重建时加 `-DPF_VULKAN=ON` |
+| 卡顿、dropped 增长 | CPU 后端在 1080p 跑不动 | 用 GPU 构建；先用 720p 验证链路 |
+| 属性页显示 no status | 打开的是别的滤镜属性页 | 确认选中的是 PolarisFlow FRC |
+
+## 8. 已知限制
+
+- 只接受逐行 8-bit NV12 系统内存帧；P010、10-bit、HDR 会透传。
+- 输出时间戳从 0 起算，暂未加上 segment 起点偏移；正常从头播放可用，拖动后时间戳可能偏移，属于 M2 后续工作。
+- 滤镜不做缩放，4K 输出由 MPCVR 完成；原生 4K 插帧不在当前范围。
+- 真实播放器插入与实播记录仍待补；本页步骤基于滤镜的图级测试与接口验证，播放器菜单名称可能随版本略有差异。

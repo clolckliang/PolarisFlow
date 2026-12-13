@@ -16,6 +16,8 @@ ctest --test-dir build-frc -C Release --output-on-failure
 
 滤镜默认透传，安装后不会改变播放结果。设置 `POLARISFLOW_FRC=1` 再启动播放器才会插帧；首版只接受系统内存中的逐行 NV12，其它格式一律透传。注册与取消注册沿用 `.ax` 的方式，但使用独立 CLSID 和 `MERIT_DO_NOT_USE`，需要显式选择，不会顶替现有渲染器。真实播放器插入、DXVA2/D3D11 分配器和属性页仍待验证。
 
+实播步骤、检查清单与故障排查见 [滤镜实播接入](frc-quickstart.md)。
+
 ## 已安装 x64 MPC Video Renderer 时
 
 如果已拿到预览包，解压到固定目录，跳到第二段命令。自行编译需要 Git、CMake 3.21+、Visual Studio 2022 C++ 桌面开发工具及 Windows SDK。用 Python 3.10+ 运行额外的源码检查。
