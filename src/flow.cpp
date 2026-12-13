@@ -209,17 +209,46 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
         for (auto &level : coarse_)
             verify(level.size, level.fields, level.grid);
     }
-    if (motionCut) {
-        double consistent = 0, error = 0;
+    if (motionCut && grid_.stride == 8) {
+        // A brightness flash keeps the local structure but not the raw SAD:
+        // compare mean-removed blocks at the estimated vector and require real
+        // texture, so flat black/white cuts still count as cuts.
+        const int columns = (s.width + 7) / 8, rows = (s.height + 7) / 8;
+        double good = 0;
+        for (int by = 0; by < rows; ++by)
+            for (int bx = 0; bx < columns; ++bx) {
+                const std::size_t index = std::size_t(by) * columns + bx;
+                const Motion &forward = fields_.forward[index], &reverse = fields_.reverse[index];
+                const int x = bx * 8, y = by * 8;
+                const int w = std::min(8, s.width - x), h = std::min(8, s.height - y);
+                const int dx = forward.x / grid_.pel, dy = forward.y / grid_.pel;
+                if (x + dx < 0 || y + dy < 0 || x + dx + w > s.width ||
+                    y + dy + h > s.height)
+                    continue;
+                long sumA = 0, sumB = 0;
+                for (int v = 0; v < h; ++v)
+                    for (int u = 0; u < w; ++u) {
+                        sumA += a_[(y + v) * s.width + x + u];
+                        sumB += b_[(y + dy + v) * s.width + x + dx + u];
+                    }
+                const double meanA = double(sumA) / (w * h), meanB = double(sumB) / (w * h);
+                double normalized = 0, gradient = 0;
+                for (int v = 0; v < h; ++v)
+                    for (int u = 0; u < w; ++u) {
+                        const int av = a_[(y + v) * s.width + x + u];
+                        const int bv = b_[(y + dy + v) * s.width + x + dx + u];
+                        normalized += std::abs(int(av - meanA) - int(bv - meanB));
+                        if (u + 1 < w)
+                            gradient += std::abs(a_[(y + v) * s.width + x + u + 1] - av);
+                    }
+                const int cycle =
+                    (std::abs(forward.x + reverse.x) + std::abs(forward.y + reverse.y)) /
+                    grid_.pel;
+                if (cycle <= 2 && normalized / (w * h) <= 6 && gradient / (w * h) >= 2)
+                    good += 1;
+            }
         const std::size_t count = fields_.forward.size();
-        for (std::size_t block = 0; block < count; ++block) {
-            const Motion &forward = fields_.forward[block], &reverse = fields_.reverse[block];
-            const int cycle =
-                (std::abs(forward.x + reverse.x) + std::abs(forward.y + reverse.y)) / grid_.pel;
-            consistent += cycle <= 2;
-            error += (forward.sad + reverse.sad) / (2.0 * 64.0);
-        }
-        if (cut_ && count && consistent / count >= 0.6 && error / count <= 8)
+        if (cut_ && count && good / count >= 0.5)
             cut_ = false;
     }
 }
