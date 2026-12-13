@@ -556,19 +556,29 @@ std::vector<Byte> frame(int seed) {
     return out;
 }
 
+// P010 packs the same 4:2:0 layout into two bytes per sample.
+std::vector<Byte> wideFrame(int seed) {
+    const auto base = frame(seed);
+    std::vector<Byte> out(base.size() * 2);
+    for (std::size_t i = 0; i < out.size(); ++i)
+        out[i] = Byte((i * 11 + seed * 29) & 0xff);
+    return out;
+}
+
 AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667,
-                        int stride = 0) {
+                        int stride = 0, const GUID &subtype = MEDIASUBTYPE_NV12, int bpp = 1) {
     std::memset(&header, 0, sizeof(header));
     header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     header.bmiHeader.biWidth = 320;
     header.bmiHeader.biHeight = 180;
     header.bmiHeader.biPlanes = 1;
-    header.bmiHeader.biBitCount = 12;
-    header.bmiHeader.biSizeImage = stride ? stride * 180 * 3 / 2 : 320 * 180 * 3 / 2;
+    header.bmiHeader.biBitCount = WORD(bpp == 1 ? 12 : 16);
+    header.bmiHeader.biCompression = bpp == 1 ? 0x3231564E : 0x30313050; // NV12 / P010
+    header.bmiHeader.biSizeImage = (stride ? stride : 320 * bpp) * 180 * 3 / 2;
     header.AvgTimePerFrame = average;
     AM_MEDIA_TYPE type{};
     type.majortype = MEDIATYPE_Video;
-    type.subtype = MEDIASUBTYPE_NV12;
+    type.subtype = subtype;
     type.formattype = FORMAT_VideoInfo;
     type.pbFormat = reinterpret_cast<BYTE *>(&header);
     type.cbFormat = sizeof(header);
@@ -578,7 +588,8 @@ AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667
 // Builds one graph, pushes `count` frames and returns what the sink saw.
 Recorder runGraph(int count, bool passthrough, bool flushAfter,
                   pfvr::FrcCounters *counters = nullptr, REFERENCE_TIME average = 416667,
-                  int stride = 0, REFERENCE_TIME offset = 0) {
+                  int stride = 0, REFERENCE_TIME offset = 0,
+                  const GUID &subtype = MEDIASUBTYPE_NV12, int bpp = 1) {
     Recorder recorder;
     IGraphBuilder *graph = nullptr;
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
@@ -591,7 +602,7 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     check(graph->AddFilter(sink, L"sink"), "add sink");
 
     VIDEOINFOHEADER header{};
-    AM_MEDIA_TYPE type = mediaType(header, average, stride);
+    AM_MEDIA_TYPE type = mediaType(header, average, stride, subtype, bpp);
     IPin *output = nullptr;
     IPin *input = nullptr;
     IPin *sinkPin = nullptr;
@@ -607,7 +618,7 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     ULONG fetchedTypes = 0;
     require(types->Next(1, &candidate, &fetchedTypes) == S_OK && fetchedTypes == 1,
             "output enumerates the negotiated type");
-    require(candidate->subtype == MEDIASUBTYPE_NV12, "enumerated type is NV12");
+    require(candidate->subtype == type.subtype, "enumerated type matches the negotiated one");
     if (candidate->pbFormat)
         CoTaskMemFree(candidate->pbFormat);
     CoTaskMemFree(candidate);
@@ -621,8 +632,8 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
 
     const auto push = [&](int index) {
         auto *sample = new Sample;
-        sample->buffer = frame(index);
-        if (stride > 320) {
+        sample->buffer = bpp == 1 ? frame(index) : wideFrame(index);
+        if (bpp == 1 && stride > 320) {
             // Pad luma and chroma rows the way a hardware decoder does.
             std::vector<Byte> padded(std::size_t(stride) * 180 * 3 / 2);
             for (int y = 0; y < 180; ++y)
@@ -799,6 +810,19 @@ void seekOffset() {
         require(step >= 165000 && step <= 168000, "seek keeps 60 fps spacing");
     }
 }
+
+// P010/P016 sources are forwarded untouched; interpolation stays 8-bit only.
+void tenBitPassthrough() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    pfvr::FrcCounters counters{};
+    const auto recorder =
+        runGraph(12, false, false, &counters, 416667, 0, 0, pfvr::subtypeP010, 2);
+    require(recorder.records.size() == 12, "10-bit forwards every frame");
+    require(counters.framesIn == 12 && counters.framesOut == 12, "10-bit counters");
+    for (std::size_t i = 0; i < recorder.records.size(); ++i)
+        require(recorder.records[i].data == wideFrame(int(i)), "10-bit keeps frame bytes");
+}
 } // namespace
 
 int main() {
@@ -809,6 +833,7 @@ int main() {
     fractionalRate();
     paddedInput();
     seekOffset();
+    tenBitPassthrough();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

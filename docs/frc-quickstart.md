@@ -26,7 +26,7 @@
 
 第一次验证必须把完美解码的**硬件加速改成「无」**（或让 LAV 视频解码器输出系统内存 NV12）。D3D11 硬解送来的样本是纹理，当前版本的滤镜只处理系统内存帧，会直接透传。
 
-如果片源是 10-bit（HEVC 常见），LAV 默认输出 **P010**，滤镜只接受 NV12，连接会被拒绝，播放器会直接跳过它——表现就是滤镜列表里看不到 PolarisFlow FRC。请在 LAV 视频解码器的 **Output Formats** 里取消 `P010`/`P016`、勾选 `NV12`，再重新播放。10-bit/HDR 的直通属于后续阶段。
+10-bit 片源（HEVC 常见）LAV 默认输出 **P010**。滤镜现在会接受 P010/P016 并**原样透传**（不插帧）；要插帧请在 LAV 视频解码器的 **Output Formats** 里取消 `P010`/`P016`、勾选 `NV12`，让 LAV 先转 8-bit。HDR 元数据暂不处理。
 
 解码器给出的 NV12 常带行对齐（例如宽度 1920、步长 2048），滤镜会按 `biSizeImage` 还原步长，内部转成紧密排列再计算，输出时再按同样步长写回；`FORMAT_VideoInfo` 与 `FORMAT_VideoInfo2` 都接受。协商仍然失败时，原因会写进 `%TEMP%\PolarisFlowFRC-play.log`（格式类型、尺寸、`biSizeImage`）。
 
@@ -87,7 +87,7 @@ $env:POLARISFLOW_FRC = '1'
 
 ## 8. 渲染器包装模式（PotPlayer 实播推荐）
 
-PotPlayer 的「全局滤镜优先权」只会把解码器接到外部滤镜的输入，不会再把它的输出接到渲染器，所以纯变换滤镜在 PotPlayer 里无法插帧。渲染器包装模式绕开这一点：把 `PolarisFlowRenderer.ax` 顶替 Pure Codec 的 `MpcVideoRenderer64.ax`，PotPlayer 仍按「MPC 视频渲染器」加载，实际拿到的是我们的渲染器——它只有一个 NV12 输入引脚，内部从备份出的 `MpcVideoRenderer64.stock.ax` 加载真 MPCVR 负责显示。
+PotPlayer 的「全局滤镜优先权」只会把解码器接到外部滤镜的输入，不会再把它的输出接到渲染器，所以纯变换滤镜在 PotPlayer 里无法插帧。渲染器包装模式绕开这一点：把 `PolarisFlowRenderer.ax` 顶替 Pure Codec 的 `MpcVideoRenderer64.ax`，PotPlayer 仍按「MPC 视频渲染器」加载，实际拿到的是我们的渲染器——它只有一个视频输入引脚（NV12，或透传用的 P010/P016），内部从备份出的 `MpcVideoRenderer64.stock.ax` 加载真 MPCVR 负责显示。
 
 ```powershell
 .\tools\install_renderer.ps1              # 管理员；备份原版并替换，写入内部内核路径
@@ -108,11 +108,11 @@ progress: in=49 out=121 dropped=0 interpolation=on
 
 - 替换的是 Pure Codec 的 MPCVR 文件，**所有**使用该文件的播放器都会经过包装器；`-Uninstall` 可完全还原。
 - PotPlayer 的「视频渲染器」下拉仍显示 MPC 视频渲染器，属性页由内部 MPCVR 提供；插帧状态看日志或 `IFrcStatus`。
-- 拖动进度条的起点偏移、10-bit 直通等限制与变换版相同。
+- 拖动进度条以首个样本 PTS 锚定时间戳；10-bit 源走透传（不插帧）。
 
 ## 9. 已知限制
 
-- 只接受逐行 8-bit NV12 系统内存帧；P010、10-bit、HDR 会透传。
+- 接受逐行 8-bit NV12 与 10-bit P010/P016 系统内存帧：8-bit 走插帧，10-bit 原样透传（插帧仍限 8-bit）；HDR 元数据不处理。
 - 源帧率按 `AvgTimePerFrame` 还原：23.976 与 29.97 分别输出 59.94，不会四舍五入成 24/30。
 - 输出时间戳从 0 起算，暂未加上 segment 起点偏移；正常从头播放可用，拖动后时间戳可能偏移，属于 M2 后续工作。
 - 滤镜不做缩放，4K 输出由 MPCVR 完成；原生 4K 插帧不在当前范围。

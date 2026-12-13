@@ -136,6 +136,7 @@ progress: in=625 out=1561 dropped=0 interpolation=on
 - 输出/输入 = 2.5，即 23.976 → 59.94；25 秒窗口内输入严格 24.0 帧/秒（实时节拍正确）。
 - 丢帧计数为 0；首帧亮度均值 115（帧内容有效）。
 - 关掉 `POLARISFLOW_FRC` 时 `out=in`，纯透传可用。
+- 10-bit 源（LAV 输出 P010）走直通：日志 `source: 10-bit passthrough`、`progress ... bits=10`、`out=in`；MPCVR 正常出图（亮度 22–109）。插帧仍限 8-bit，要插帧需让 LAV 转 NV12。
 
 实播中确认的关键缺陷：包装器必须替播放器调用 `IBasicVideo::SetDestinationPosition`，否则 MPCVR 的 DX11 路径清空后台缓冲后跳过绘制，表现为纯黑屏。目标尺寸取自内部 MPCVR 的 `IVideoWindow::get_Owner` 窗口客户区。
 

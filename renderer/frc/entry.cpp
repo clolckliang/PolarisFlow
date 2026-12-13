@@ -91,12 +91,14 @@ HRESULT registerFilter(bool install) {
     if (FAILED(hr))
         return hr;
     if (install) {
-        REGPINTYPES types{&MEDIATYPE_Video, &MEDIASUBTYPE_NV12};
+        REGPINTYPES types[3]{{&MEDIATYPE_Video, &MEDIASUBTYPE_NV12},
+                             {&MEDIATYPE_Video, &pfvr::subtypeP010},
+                             {&MEDIATYPE_Video, &pfvr::subtypeP016}};
 #ifdef PF_RENDERER_MODE
         REGFILTERPINS2 pins[1]{};
         pins[0].cInstances = 1;
-        pins[0].nMediaTypes = 1;
-        pins[0].lpMediaType = &types;
+        pins[0].nMediaTypes = 3;
+        pins[0].lpMediaType = types;
         REGFILTER2 filter{};
         filter.dwVersion = 2;
         filter.dwMerit = MERIT_PREFERRED;
@@ -107,12 +109,12 @@ HRESULT registerFilter(bool install) {
 #else
         REGFILTERPINS2 pins[2]{};
         pins[0].cInstances = 1;
-        pins[0].nMediaTypes = 1;
-        pins[0].lpMediaType = &types;
+        pins[0].nMediaTypes = 3;
+        pins[0].lpMediaType = types;
         pins[1].dwFlags = REG_PINFLAG_B_OUTPUT;
         pins[1].cInstances = 1;
-        pins[1].nMediaTypes = 1;
-        pins[1].lpMediaType = &types;
+        pins[1].nMediaTypes = 3;
+        pins[1].lpMediaType = types;
         REGFILTER2 filter{};
         filter.dwVersion = 2;
         filter.dwMerit = MERIT_DO_NOT_USE;

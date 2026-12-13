@@ -122,15 +122,24 @@ void noteConnect(const wchar_t *stage, HRESULT hr) {
 struct Format {
     Size size{0, 0};
     int stride = 0; // bytes per plane row; >= size.width when the decoder pads
+    int bytesPerSample = 1; // 1 for NV12, 2 for P010/P016
+    int bits = 8;
     bool valid = false;
-    int packed() const { return size.bytes(); }
+    int packed() const { return size.bytes() * bytesPerSample; }
     int buffer() const { return stride * size.height * 3 / 2; }
-    bool padded() const { return stride != size.width; }
+    bool padded() const { return stride != size.width * bytesPerSample; }
 };
 
 bool parseFormat(const AM_MEDIA_TYPE *type, Format &out, Rate &source) {
     out = {};
-    if (!type || type->majortype != MEDIATYPE_Video || type->subtype != MEDIASUBTYPE_NV12)
+    if (!type || type->majortype != MEDIATYPE_Video)
+        return false;
+    int bpp = 0;
+    if (type->subtype == MEDIASUBTYPE_NV12)
+        bpp = 1;
+    else if (type->subtype == pfvr::subtypeP010 || type->subtype == pfvr::subtypeP016)
+        bpp = 2;
+    if (!bpp)
         return false;
     VIDEOINFOHEADER header{};
     if (type->formattype == FORMAT_VideoInfo && type->pbFormat &&
@@ -146,7 +155,7 @@ bool parseFormat(const AM_MEDIA_TYPE *type, Format &out, Rate &source) {
     }
     try {
         const Size size{int(header.bmiHeader.biWidth), int(header.bmiHeader.biHeight)};
-        int stride = size.width;
+        int stride = size.width * bpp;
         const int image = int(header.bmiHeader.biSizeImage);
         if (image > 0) {
             const int rows = size.height * 3 / 2;
@@ -154,10 +163,12 @@ bool parseFormat(const AM_MEDIA_TYPE *type, Format &out, Rate &source) {
                 return false;
             stride = image / rows;
         }
-        if (stride < size.width || stride % 2)
+        if (stride < size.width * bpp || stride % 2)
             return false;
         out.size = size;
         out.stride = stride;
+        out.bytesPerSample = bpp;
+        out.bits = bpp == 1 ? 8 : (type->subtype == pfvr::subtypeP010 ? 10 : 16);
         out.valid = true;
     } catch (...) {
         return false;
@@ -603,6 +614,7 @@ class Filter final : public IBaseFilter {
     Frame packed_;
     REFERENCE_TIME baseTime_ = 0;
     bool baseKnown_ = false;
+    bool tenBitLogged_ = false;
     AM_MEDIA_TYPE *accepted_ = nullptr;
     bool autoWireTried_ = false;
     std::atomic<bool> wireWatchStarted_{false};
@@ -1392,12 +1404,17 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
         target_ = Rate{int(std::lround(fps * 2)), 1};
     else
         target_ = Rate{60, 1};
-    try {
-        pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_, Mode::Balanced,
-                                                    4, *matcher_);
-        pipeline_->setPassthrough(!enabled_);
-    } catch (...) {
-        return E_FAIL;
+    if (format_.bytesPerSample > 1) {
+        // 10-bit sources are forwarded untouched; the pipeline is 8-bit only.
+        pipeline_.reset();
+    } else {
+        try {
+            pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_,
+                                                        Mode::Balanced, 4, *matcher_);
+            pipeline_->setPassthrough(!enabled_);
+        } catch (...) {
+            return E_FAIL;
+        }
     }
     if (!logged_) {
         noteStart(enabled_, backend_, source_, target_, format_.stride, format_.size.width,
@@ -1732,11 +1749,12 @@ void Filter::logProgress() {
     if (produced < milestone_)
         return;
     wchar_t line[200]{};
-    StringCchPrintfW(line, 200, L"progress: in=%llu out=%llu dropped=%llu interpolation=%ls",
+    StringCchPrintfW(line, 200,
+                     L"progress: in=%llu out=%llu dropped=%llu interpolation=%ls bits=%d",
                      static_cast<unsigned long long>(framesIn_.load()),
                      static_cast<unsigned long long>(produced),
                      static_cast<unsigned long long>(dropped_.load()),
-                     enabled_ ? L"on" : L"off");
+                     enabled_ ? L"on" : L"off", format_.bits);
     noteEvent(line);
     milestone_ = produced + 240;
 }
@@ -1757,6 +1775,20 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         }
     }
     ++framesIn_;
+    if (format_.bytesPerSample > 1) {
+        // 10-bit sources pass through untouched: interpolation is 8-bit only.
+        if (!tenBitLogged_) {
+            tenBitLogged_ = true;
+            noteEvent(L"source: 10-bit passthrough (interpolation needs 8-bit)");
+        }
+        const HRESULT hr = output_->forward(sample);
+        if (SUCCEEDED(hr))
+            ++framesOut_;
+        else
+            ++dropped_;
+        logProgress();
+        return S_OK;
+    }
     if (!enabled_) {
         // Passthrough keeps the decoder's own sample, timestamps and flags.
         const HRESULT hr = output_->forward(sample);
