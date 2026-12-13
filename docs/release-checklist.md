@@ -14,9 +14,9 @@ cmake --build build-vk --config Release --parallel
 ctest --test-dir build-vk -C Release -V
 ```
 
-- 期望 9/9 通过（core、benchmark-smoke、cli、filter-graph、filter-dll、filter-graph-io、filter-mpcvr、filter-renderer，以及启用 GPU 测试时的 gpu-parity）。
+- 默认配置 9/9；开启 `PF_GPU_TESTS=ON` 后 10/10（额外包含 `gpu-parity`）。
 - 记录 `Vulkan:` 后的设备名；软件 Vulkan（lavapipe）结果不能当作 RX 590 实时性能。
-- `gpu-parity` 默认不启用层级；若本次改动了 `merge.comp`，另跑一次 `POLARISFLOW_EXP_HIER=1` 的 CPU/Vulkan 对照。
+- `gpu-parity` 内含层级用例（测试自行设置 `EXP_HIER=1`），会 dispatch `merge.comp`，无需手工加环境变量。
 
 ## 2. 诊断输出
 
