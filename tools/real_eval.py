@@ -51,15 +51,21 @@ def main():
         src = os.path.join(root, "in.nv12")
         out = os.path.join(root, "out.nv12")
         open(src, "wb").write(source.tobytes())
-        for tag, extra in (("baseline", {}),
-                           ("window", {"POLARISFLOW_EXP_WINDOW": "1",
-                                       "POLARISFLOW_EXP_WINDOW_REACH": args.reach})):
+        variants = (
+            ("baseline", {}, args.radius),
+            ("window", {"POLARISFLOW_EXP_WINDOW": "1",
+                        "POLARISFLOW_EXP_WINDOW_REACH": args.reach}, args.radius),
+            ("hier", {"POLARISFLOW_EXP_HIER": "1",
+                      "POLARISFLOW_EXP_HIER_LIMIT": "16",
+                      "POLARISFLOW_EXP_HIER_SCALES": "2"}, "4"),
+        )
+        for tag, extra, radius in variants:
             env = os.environ.copy()
             env.update(extra)
             if os.path.exists(out):
                 os.remove(out)
             subprocess.run([converter, str(WIDTH), str(HEIGHT), "12", "24", src, out,
-                            args.radius, "--mode=balanced"],
+                            str(radius), "--mode=balanced"],
                            check=True, env=env, stdout=subprocess.DEVNULL)
             frames = np.fromfile(out, dtype=np.uint8).reshape(-1, HEIGHT * 3 // 2, WIDTH)
             odd = np.arange(1, min(len(frames), args.frames), 2)
@@ -70,4 +76,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

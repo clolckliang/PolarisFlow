@@ -150,34 +150,53 @@ python tools/compare_mvu.py build-vk/Release/pf-convert.exe --no-mvu --samples b
 
 读法：遮挡软权重、运动场后处理、额外细化与邻块传播都没有带来收益，说明当前 SAD 块匹配 + 双向投影已经接近这套架构的上限；真正的差距在**搜索架构本身**（半径 4→16 可拿回约 0.7 dB 中的大部分，但半径 12 起超预算）。要再往上走需要更强的匹配（层级/金字塔细化、多假设或稠密光流），而不是后处理或候选补丁。后续若在 RX 590 上有预算余量，可把半径提高到 8（1080p p95 36.5 ms，余量约 12%）。
 
-### 5.5 层级扩展：用 balanced 的代价拿到 pyramid 质量
+### 5.5 层级扩展：GPU 单次提交 + GPU merge
 
-`pyramid` 模式先用 radius 16 做全分辨率搜索、再叠加 1/2 与 1/4 粗层假设，质量最好但远超预算。反过来只保留**粗层假设**：`balanced` 按常规半径（4/6）估计全分辨率场，然后复用 `extendSearch` 的 1/2、1/4 层级与 merge（接受位移上限 16），用环境变量 `POLARISFLOW_EXP_HIER=1` 门控（默认关闭，基线不变）。
+`balanced` 按常规半径估计全分辨率场，再叠加 1/2（可选 1/4）粗层候选。当前实现把降采样后的粗层搜索、细层搜索和 merge **录进同一条 Vulkan command buffer**，只做一次 submit、一次 fence，并只回读最终细层字段（`shaders/merge.comp` 逐行复刻 CPU merge 的候选/边界/tie 规则）。用环境变量门控，默认关闭：
 
-四组样片（`balanced`，radius 4 + 层级）与 `pyramid` 逐项一致：
+```powershell
+$env:POLARISFLOW_EXP_HIER = '1'
+$env:POLARISFLOW_EXP_HIER_LIMIT = '16'
+$env:POLARISFLOW_EXP_HIER_SCALES = '2'   # 只跑 1/2 层；4 表示 1/2 + 1/4
+```
 
-| 样片 | 层级 r4 Y / occ | pyramid Y / occ |
-| --- | ---: | ---: |
-| testsrc2 30→60 | 30.906 / 17.778 | 30.906 / 17.778 |
-| testsrc2 24→60 | 31.661 / 19.523 | 31.661 / 19.523 |
-| Big Buck Bunny | 35.346 / 25.568 | 35.346 / 25.568 |
-| bikes | 27.615 / 18.416 | 27.615 / 18.416 |
+四组样片（CPU/Vulkan 逐字节一致）：
 
-1080p Vulkan 合成平移的代价：
+| 配置 | ts2 30→60 | ts2 24→60 | BBB | bikes |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 balanced r6 | 30.910 | 31.668 | 34.127 | 27.020 |
+| balanced r4 + 1/2 层 | 30.905 | 31.659 | 35.059 | 27.112 |
+| balanced r4 + 两层 | 30.906 | 31.661 | 35.346 | 27.615 |
+
+两层输出与 `pyramid` 逐项一致；单层是 1080p 预算下的折中。
+
+1080p Vulkan 合成平移（48 间隔）：
 
 | 配置 | interval p50 / p95 | above 41.67 ms |
 | --- | ---: | ---: |
-| balanced r4（基线） | 24.2 / 28.3 ms | 0/48 |
-| balanced r4 + 层级 | 32.9 / 38.5 ms | 0/48 |
-| pyramid r16 | 64.0 / 98.3 ms | 48/48 |
+| balanced r4（基线） | 25.7 / 28.7 ms | 0/48 |
+| balanced r4 + 1/2 层 | 33.5 / 38.9 ms | 0/48 |
+| balanced r4 + 两层 | 37.0 / 43.7 ms | 7/48 |
+| pyramid r16（历史数据） | 64.0 / 98.3 ms | 48/48 |
 
-读法：层级扩展把 pyramid 的质量压到约一半的代价，p95 仍在 41.67 ms 内（余量约 7.6%，但低于 20% 的目标）。下一步应优化 merge（低 SAD 时跳过粗层候选、限制候选数）把 p95 压到 33 ms 以内，再决定是否把它设为默认或独立 mode。
+真实素材（两集《Shameless》、每集 3 段、留出 30 帧；对比默认 r6）：
+
+| 片源/位置 | ΔY | ΔUV |
+| --- | ---: | ---: |
+| E01 120 s | −0.014 | −0.002 |
+| E01 400 s | +0.094 | +0.048 |
+| E01 800 s | +0.055 | +0.069 |
+| E02 120 s | −0.101 | −0.105 |
+| E02 400 s | +0.101 | +0.119 |
+| E02 800 s | +0.121 | +0.096 |
+
+读法：单层层级在 5/6 个真实片段上 Y 正收益（+0.05～0.12），合成样片 BBB +0.93；绝对预算 41.67 ms 全部满足，但 20% 余量（p95 ≤ 33.3 ms）仍未达到，因此默认关闭，等 RX 590 实测与更多片段再决定。
 
 复现：
 
 ```powershell
-$env:POLARISFLOW_EXP_HIER = '1'
-python tools/compare_mvu.py build-vk/Release/pf-convert.exe --no-mvu --samples build-samples/skvideo/datasets/data
+python tools/compare_mvu.py build-vk/Release/pf-convert.exe --no-mvu --samples build-samples/skvideo/datasets/data --radius 4 --vulkan
+python tools/real_eval.py "D:\path\to\movie.mkv" --start 400
 .\build-frc\Release\pf-bench.exe --vulkan --radius 4
 ```
 
