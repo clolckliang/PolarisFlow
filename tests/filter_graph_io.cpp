@@ -34,6 +34,8 @@ void check(HRESULT hr, const char *what) {
 struct Record {
     REFERENCE_TIME start = 0;
     REFERENCE_TIME stop = 0;
+    bool preroll = false;
+    bool discontinuity = false;
     std::vector<Byte> data;
 };
 
@@ -55,6 +57,7 @@ class Sample final : public IMediaSample {
     REFERENCE_TIME start = 0, stop = 0;
     long actual = 0;
     BOOL sync = TRUE, preroll = FALSE, discontinuity = FALSE;
+    bool hasTime = true;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
         if (!out)
@@ -81,6 +84,8 @@ class Sample final : public IMediaSample {
     }
     long STDMETHODCALLTYPE GetSize() override { return long(buffer.size()); }
     HRESULT STDMETHODCALLTYPE GetTime(REFERENCE_TIME *s, REFERENCE_TIME *e) override {
+        if (!hasTime)
+            return VFW_E_MEDIA_TIME_NOT_SET;
         if (s)
             *s = start;
         if (e)
@@ -336,6 +341,8 @@ class SinkPin final : public IPin, public IMemInputPin {
             return S_FALSE;
         Record record;
         sample->GetTime(&record.start, &record.stop);
+        record.preroll = sample->IsPreroll() == S_OK;
+        record.discontinuity = sample->IsDiscontinuity() == S_OK;
         BYTE *data = nullptr;
         sample->GetPointer(&data);
         const long length = sample->GetActualDataLength();
@@ -1013,10 +1020,11 @@ struct Harness {
         if (graph)
             graph->Release();
     }
-    HRESULT push(Byte value, REFERENCE_TIME start) {
+    HRESULT push(Byte value, REFERENCE_TIME start, bool hasTime = true) {
         auto *sample = new Sample;
         sample->buffer = flatFrame(value);
         sample->actual = long(sample->buffer.size());
+        sample->hasTime = hasTime;
         sample->start = start;
         sample->stop = start + 416667;
         const HRESULT hr = memory->Receive(sample);
@@ -1126,6 +1134,88 @@ void timingFormula() {
     p.known = false;
     require(!p.valid(), "unknown timeline is not used");
 }
+
+// AV-04: leading frames without timestamps are back-filled from the first
+// valid PTS (CFR assumption); all-missing drops to an explicit zero base;
+// preroll, gaps and new segments are flagged instead of reusing old state.
+void timestampRecovery() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+
+    {
+        Harness h;
+        h.push(64, 0, false);
+        h.push(64, 416667, true);
+        h.push(64, 833334, true);
+        require(!h.recorder.records.empty(), "back-filled frames delivered");
+        require(h.recorder.records.front().start == 0,
+                "base back-calculated from the first valid PTS");
+        require(h.recorder.records.front().discontinuity,
+                "first output is flagged discontinuity");
+    }
+    {
+        Harness h;
+        h.push(64, 0, false);
+        h.push(64, 0, false);
+        h.push(64, 833334, true);
+        require(!h.recorder.records.empty(), "two missing stamps back-filled");
+        require(h.recorder.records.front().start == 0,
+                "index back-calculation covers two frames");
+    }
+    {
+        Harness h;
+        for (int i = 0; i < 3; ++i)
+            h.push(64, 0, false);
+        check(h.input->EndOfStream(), "end of stream without timestamps");
+        require(!h.recorder.records.empty(), "degraded path still delivers");
+        require(h.recorder.records.front().start == 0, "degraded base is zero");
+    }
+    {
+        Harness h;
+        h.push(64, -416667, true);
+        h.push(64, 0, true);
+        h.push(64, 416667, true);
+        bool negative = false;
+        for (const auto &record : h.recorder.records)
+            if (record.start < 0) {
+                require(record.preroll, "negative output is flagged preroll");
+                negative = true;
+            }
+        require(negative, "negative timestamps are delivered");
+    }
+    {
+        Harness h;
+        h.push(64, 0, true);
+        h.push(64, 416667, true);
+        const std::size_t before = h.recorder.records.size();
+        h.push(64, 2416667, true);
+        h.push(64, 2833334, true);
+        bool flagged = false;
+        for (std::size_t i = before; i < h.recorder.records.size(); ++i) {
+            if (h.recorder.records[i].start >= 2416667) {
+                require(h.recorder.records[i].discontinuity,
+                        "gap output is flagged discontinuity");
+                flagged = true;
+                break;
+            }
+        }
+        require(flagged, "frames after the gap are delivered");
+    }
+    {
+        Harness h;
+        h.push(64, 50000000, true);
+        h.push(64, 50416667, true);
+        check(h.input->BeginFlush(), "flush old segment");
+        check(h.input->EndFlush(), "end old segment");
+        check(h.input->NewSegment(40000000, 50000000, 1.0), "new segment after a 50 s base");
+        const std::size_t boundary = h.recorder.records.size();
+        h.push(64, 0, false);
+        h.push(192, 40416667, true);
+        require(h.recorder.records.size() > boundary, "new segment delivered");
+        require(h.recorder.records[boundary].start == 40000000,
+                "new segment base is back-calculated, not inherited");
+    }
+}
 } // namespace
 
 int main() {
@@ -1141,6 +1231,7 @@ int main() {
     flushDuringDelivery();
     rejectionStopsSending();
     timingFormula();
+    timestampRecovery();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

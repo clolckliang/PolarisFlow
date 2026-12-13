@@ -22,6 +22,7 @@
 #include <string>
 #include <strsafe.h>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace polaris;
@@ -586,7 +587,8 @@ class OutputPin final : public PinBase {
         return S_FALSE;
     }
 
-    SinkResult deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end, std::uint64_t gen);
+    SinkResult deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end, std::uint64_t gen,
+                       bool preroll = false, bool discontinuity = false);
     SinkResult forward(IMediaSample *sample, std::uint64_t gen);
     HRESULT forwardFlush(bool begin) {
         IPin *downstream = peer();
@@ -659,6 +661,10 @@ class Filter final : public IBaseFilter {
     HRESULT configure(const AM_MEDIA_TYPE *type);
     void counters(pfvr::FrcCounters &out) const;
     void logProgress();
+    REFERENCE_TIME sourceSpan() const;
+    void resetTimeline();
+    void deliverBatch(std::vector<std::pair<REFERENCE_TIME, Frame>> &outputs, std::uint64_t gen,
+                      REFERENCE_TIME span);
     void autoWire();
     bool tryAutoWireOnce();
 #ifdef PF_RENDERER_MODE
@@ -742,6 +748,15 @@ class Filter final : public IBaseFilter {
     Frame packed_;
     REFERENCE_TIME baseTime_ = 0;
     bool baseKnown_ = false;
+    long long segmentIndex_ = 0;
+    REFERENCE_TIME lastPts_ = 0;
+    bool lastPtsKnown_ = false;
+    std::vector<std::pair<REFERENCE_TIME, Frame>> pending_;
+    bool firstOutput_ = true;
+    bool gapPending_ = false;
+    int vfrStrikes_ = 0;
+    bool passthroughSegment_ = false;
+    bool baseDegraded_ = false;
     bool tenBitLogged_ = false;
     AM_MEDIA_TYPE *accepted_ = nullptr;
     bool autoWireTried_ = false;
@@ -1134,7 +1149,7 @@ void OutputPin::endStream() {
 }
 
 SinkResult OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end,
-                              std::uint64_t gen) {
+                              std::uint64_t gen, bool preroll, bool discontinuity) {
     if (owner()->cancelled(gen))
         return SinkResult::Cancelled;
 #ifdef PF_RENDERER_MODE
@@ -1190,8 +1205,8 @@ SinkResult OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME e
         sample->SetActualDataLength(long(std::size_t(stride_) * height_ * 3 / 2));
         sample->SetTime(&start, &end);
         sample->SetSyncPoint(TRUE);
-        sample->SetPreroll(FALSE);
-        sample->SetDiscontinuity(FALSE);
+        sample->SetPreroll(preroll ? TRUE : FALSE);
+        sample->SetDiscontinuity(discontinuity ? TRUE : FALSE);
 #ifdef PF_RENDERER_MODE
         sample->SetMediaType(const_cast<AM_MEDIA_TYPE *>(owner()->accepted()));
 #endif
@@ -1965,6 +1980,47 @@ void Filter::logProgress() {
     milestone_ = produced + 240;
 }
 
+REFERENCE_TIME Filter::sourceSpan() const {
+    return REFERENCE_TIME(10000000.0 * double(source_.den) / double(source_.num) + 0.5);
+}
+
+void Filter::resetTimeline() {
+    baseTime_ = 0;
+    baseKnown_ = false;
+    segmentIndex_ = 0;
+    lastPts_ = 0;
+    lastPtsKnown_ = false;
+    pending_.clear();
+    firstOutput_ = true;
+    gapPending_ = false;
+    vfrStrikes_ = 0;
+    passthroughSegment_ = false;
+    baseDegraded_ = false;
+}
+
+void Filter::deliverBatch(std::vector<std::pair<REFERENCE_TIME, Frame>> &outputs,
+                          std::uint64_t gen, REFERENCE_TIME span) {
+    for (auto &output : outputs) {
+        if (cancelled(gen)) {
+            ++cancelled_;
+            break;
+        }
+        const bool preroll = output.first < 0;
+        const bool discontinuity = firstOutput_ || gapPending_;
+        const SinkResult result = output_->deliver(
+            View(output.second.data(), output.second.size()), output.first, output.first + span,
+            gen, preroll, discontinuity);
+        if (result == SinkResult::Delivered || result == SinkResult::Rejected) {
+            firstOutput_ = false;
+            gapPending_ = false;
+        }
+        count(result);
+        if (result == SinkResult::Rejected || result == SinkResult::Failed)
+            break;
+    }
+    outputs.clear();
+}
+
 HRESULT Filter::onSample(IMediaSample *sample) {
     const std::uint64_t gen = generation_.load();
     if (trace().enabled()) {
@@ -1986,6 +2042,12 @@ HRESULT Filter::onSample(IMediaSample *sample) {
     ensureDestination();
 #endif
     ++framesIn_;
+    if (passthroughSegment_) {
+        const SinkResult result = output_->forward(sample, gen);
+        count(result);
+        logProgress();
+        return result == SinkResult::Delivered ? S_OK : S_FALSE;
+    }
     if (format_.bytesPerSample > 1) {
         // 10-bit sources pass through untouched: interpolation is 8-bit only.
         if (!tenBitLogged_) {
@@ -2032,31 +2094,63 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         std::lock_guard<std::mutex> lock(pipelineLock_);
         if (cancelled(gen))
             return S_FALSE;
-        if (!baseKnown_) {
-            REFERENCE_TIME start = 0, stop = 0;
-            if (SUCCEEDED(sample->GetTime(&start, &stop))) {
-                baseTime_ = start;
-                baseKnown_ = true;
+        REFERENCE_TIME pts = 0, ptsStop = 0;
+        const bool hasTime = SUCCEEDED(sample->GetTime(&pts, &ptsStop)) && ptsStop >= pts;
+        const REFERENCE_TIME period = sourceSpan();
+        if (hasTime && lastPtsKnown_) {
+            // A large jump or a backwards stamp is a break: never interpolate
+            // across it. Repeated small deviations fall back to passthrough.
+            const REFERENCE_TIME delta = pts - lastPts_;
+            if (delta <= 0 || delta > period * 3 / 2 || delta < period / 2) {
+                if (pipeline_)
+                    pipeline_->reset();
+                // Re-anchor on this frame: slots restart at zero.
+                segmentIndex_ = 0;
+                baseKnown_ = false;
+                baseTime_ = 0;
+                pending_.clear();
+                gapPending_ = true;
+                if (++vfrStrikes_ >= 3 && !passthroughSegment_) {
+                    passthroughSegment_ = true;
+                    noteEvent(L"source: variable frame intervals, passthrough for this segment");
+                }
+            } else {
+                vfrStrikes_ = 0;
             }
         }
-        pipeline_->push(View(source, std::size_t(format_.packed())),
-                        [&](const frc::Slot &slot, View frame) {
-                            outputs.emplace_back(baseTime_ + slot.stamp,
-                                                 Frame(frame.begin(), frame.end()));
-                        });
-    }
-    for (const auto &output : outputs) {
-        if (cancelled(gen)) {
-            ++cancelled_;
-            break;
+        if (hasTime) {
+            lastPts_ = pts;
+            lastPtsKnown_ = true;
         }
-        const SinkResult result = output_->deliver(
-            View(output.second.data(), output.second.size()), output.first, output.first + span,
-            gen);
-        count(result);
-        if (result == SinkResult::Rejected || result == SinkResult::Failed)
-            break;
+        if (!baseKnown_ && hasTime) {
+            // Back-calculate the segment base from the first valid stamp so
+            // leading frames without timestamps still get the right time.
+            baseTime_ = pts - REFERENCE_TIME(double(segmentIndex_) * double(period));
+            baseKnown_ = true;
+            for (auto &entry : pending_)
+                outputs.emplace_back(baseTime_ + entry.first, std::move(entry.second));
+            pending_.clear();
+        }
+        auto emit = [&](const frc::Slot &slot, View frame) {
+            if (baseKnown_) {
+                outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
+            } else if (pending_.size() < 240) {
+                pending_.emplace_back(slot.stamp, Frame(frame.begin(), frame.end()));
+            } else {
+                baseDegraded_ = true;
+                baseTime_ = 0;
+                baseKnown_ = true;
+                noteEvent(L"source: no timestamps, degraded to zero base");
+                for (auto &entry : pending_)
+                    outputs.emplace_back(entry.first, std::move(entry.second));
+                pending_.clear();
+                outputs.emplace_back(slot.stamp, Frame(frame.begin(), frame.end()));
+            }
+        };
+        pipeline_->push(View(source, std::size_t(format_.packed())), emit);
+        ++segmentIndex_;
     }
+    deliverBatch(outputs, gen, span);
     logProgress();
     return cancelled(gen) ? S_FALSE : S_OK;
 }
@@ -2064,29 +2158,27 @@ HRESULT Filter::onSample(IMediaSample *sample) {
 HRESULT Filter::onEndOfStream() {
     trace().add(traceEndOfStream, traceId_);
     const std::uint64_t gen = generation_.load();
+    const REFERENCE_TIME span = duration();
+    std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
     if (pipeline_ && enabled_ && !cancelled(gen)) {
-        const REFERENCE_TIME span = duration();
-        std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
         {
             std::lock_guard<std::mutex> lock(pipelineLock_);
             if (cancelled(gen))
                 return S_OK;
+            if (!baseKnown_ && !pending_.empty()) {
+                baseDegraded_ = true;
+                baseTime_ = 0;
+                baseKnown_ = true;
+                noteEvent(L"source: no timestamps, degraded to zero base");
+                for (auto &entry : pending_)
+                    outputs.emplace_back(entry.first, std::move(entry.second));
+                pending_.clear();
+            }
             pipeline_->end([&](const frc::Slot &slot, View frame) {
                 outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
             });
         }
-        for (const auto &output : outputs) {
-            if (cancelled(gen)) {
-                ++cancelled_;
-                break;
-            }
-            const SinkResult result = output_->deliver(
-                View(output.second.data(), output.second.size()), output.first,
-                output.first + span, gen);
-            count(result);
-            if (result == SinkResult::Rejected || result == SinkResult::Failed)
-                break;
-        }
+        deliverBatch(outputs, gen, span);
     }
     IPin *peer = output_->peer();
     trace().flush();
@@ -2109,8 +2201,7 @@ void Filter::onFlush(bool begin) {
             std::lock_guard<std::mutex> lock(pipelineLock_);
             if (pipeline_)
                 pipeline_->reset();
-            baseTime_ = 0;
-            baseKnown_ = false;
+            resetTimeline();
 #ifdef PF_RENDERER_MODE
             hasBase_ = false;
             presentation_ = {};
@@ -2122,8 +2213,7 @@ void Filter::onFlush(bool begin) {
             std::lock_guard<std::mutex> lock(pipelineLock_);
             if (pipeline_)
                 pipeline_->reset();
-            baseTime_ = 0;
-            baseKnown_ = false;
+            resetTimeline();
         }
         if (output_)
             output_->forwardFlush(false);
@@ -2140,9 +2230,12 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
                          static_cast<long long>(start), static_cast<long long>(stop));
         noteEvent(line);
     }
-    baseKnown_ = false;
-    if (pipeline_)
-        pipeline_->reset();
+    {
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (pipeline_)
+            pipeline_->reset();
+        resetTimeline();
+    }
 #ifdef PF_RENDERER_MODE
     hasBase_ = false;
     presentation_.segment = start;
@@ -2162,8 +2255,7 @@ HRESULT Filter::Stop() {
         std::lock_guard<std::mutex> lock(pipelineLock_);
         if (pipeline_)
             pipeline_->reset();
-        baseTime_ = 0;
-        baseKnown_ = false;
+        resetTimeline();
 #ifdef PF_RENDERER_MODE
         hasBase_ = false;
         presentation_ = {};
