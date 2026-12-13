@@ -72,3 +72,12 @@
 - **变速**：`NewSegment(rate)` 只用于 `Presentation.due` 的时钟换算（`/rate`），样本时间戳本身不缩放，避免重复应用；`timingFormula` 覆盖 2×/0.5×。
 - **自动测试**：`timestampRecovery` 覆盖前 1/2 帧无戳回推、全部无戳降级、负 PTS 预滚标志、2 s 跳变不插值且带 discontinuity、上一段 5 s 基准后新段按 40 s 回推不复用旧基。
 - **未测**：真实 VFR/可变速率片源与 0.5×/2× 实播表现仍在 AV-05 验证；`24→60`、`24000/1001→60000/60000` 整序列由既有 `fractionalRate`/`segmentSwitch` 覆盖。
+
+### AV-05 实播同步验收（部分完成，待音频补测）
+
+- **自动测试**：`filter-graph`、`filter-dll`、`filter-graph-io`、`filter-renderer`、`filter-mpcvr` 等 9/9 通过。
+- **实播**：PotPlayer + LAV + MPC-VR 播放 `syncflash40.mp4`（24000/1001→60000/1001，带同步白闪与 1 kHz 短音），插帧与透传均正常出声、零丢帧；本机 4 次拖动。
+- **实播发现的真实缺陷**：拖动后 LAV 样本 PTS 从 0 重新计时，原调度公式多减 `NewSegment.start`，导致视频被判晚 5–14 s、不再按图时钟等待。修复（`78c466d`）后 sync 日志：`late` 中位数 0 ms、P95 2 ms、拖动后单帧最大 18 ms、`receive` 全部 `S_OK`。
+- **稳态音画对照**（60 fps 屏捕 + WASAPI loopback，19 次事件，绝对时间对齐）：插帧相对透传新增偏差 **+3.8 ms 均值**，小于一个输出周期 16.68 ms；逐事件 P95 约 27 ms 受 60 Hz 屏捕相位量化限制，不作为误差结论。
+- **拖动后的音画对照：未完成**。多次采集因前台窗口遮挡、PotPlayer 恢复上次进度导致视频事件与音频事件数量不匹配（5–6 对 13），数据不可用；方法与限制见 [av-sync-method.md](av-sync-method.md)。
+- **结论**：AV-05 **不判通过**，OSD-01～05 暂不启动。补测需要独立采集设备（或专用无交互桌面 + 关闭记忆进度），按任务书的拖动矩阵与 30 min 观察重新采集。
