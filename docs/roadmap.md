@@ -108,7 +108,7 @@ CfL / KrigBilateral 用亮度引导色度，成本低、对彩边和彩色文字
 
 | 里程碑 | 目标 | 主要交付 | 验收 | 预估 |
 | --- | --- | --- | --- | ---: |
-| M2 | 滤镜骨架 | `PolarisFlowFRC.ax`（sysmem NV12）、复用 `Cadence`、flush/seek、透传 | 图级测试：24→60 每两帧出 5 帧、时间戳序列、flush 后无残留；**骨架与测试已完成**，实播待做 | 3–5 天 |
+| M2 | 滤镜骨架 | `PolarisFlowFRC.ax`（sysmem NV12）、复用 `Cadence`、flush/seek、透传 | 图级测试（含真实 `IGraphBuilder` 连接）：24→60、时间戳序列、flush 后归零、EOS 均已通过；**实播待做** | 3–5 天 |
 | M3 | 零拷贝 | DXVA2/D3D11 分配器、Vulkan 外部内存、回退路径 | 无整帧往返；两路径哈希一致 | 5–8 天 |
 | M4 | 实机实时化 | RX 590 分段计时、pyramid `pair` 优化 | interval p95 ≤ 41.67 ms（1080p 24→60） | 5–8 天 |
 | M5 | 画质：遮挡与切镜 | 遮挡 mask、切镜运动一致性判据 | bikes ≥ 27.9 dB（差 MVU < 0.5），四组不退化 | 8–12 天 |

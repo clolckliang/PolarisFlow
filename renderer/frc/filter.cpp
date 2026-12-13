@@ -447,6 +447,11 @@ HRESULT InputPin::QueryInterface(REFIID iid, void **out) {
 HRESULT InputPin::connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) {
     if (!other || !type)
         return E_POINTER;
+    if (peer())
+        return VFW_E_ALREADY_CONNECTED;
+    const HRESULT configured = owner()->configure(type);
+    if (FAILED(configured))
+        return configured;
     const HRESULT hr = other->ReceiveConnection(this, type);
     if (FAILED(hr))
         return hr;
