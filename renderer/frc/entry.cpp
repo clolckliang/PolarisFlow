@@ -12,10 +12,11 @@ std::atomic<long> servers{0};
 
 class Factory final : public IClassFactory {
     std::atomic<ULONG> refs_{1};
+    bool page_;
     ~Factory() { --servers; }
 
   public:
-    Factory() { ++servers; }
+    explicit Factory(bool page) : page_(page) { ++servers; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
         if (!out)
             return E_POINTER;
@@ -36,7 +37,7 @@ class Factory final : public IClassFactory {
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID iid, void **out) override {
         if (outer)
             return CLASS_E_NOAGGREGATION;
-        return pfvr::createFilter(iid, out);
+        return page_ ? pfvr::createPage(iid, out) : pfvr::createFilter(iid, out);
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
         if (lock)
@@ -52,9 +53,9 @@ HRESULT classPath(wchar_t *path, DWORD size) {
     return count && count < size ? S_OK : HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME);
 }
 
-HRESULT registerClass(bool install) {
+HRESULT registerClass(const GUID &id, bool install) {
     wchar_t key[96] = L"CLSID\\";
-    if (!StringFromGUID2(pfvr::frcId, key + 6, 40))
+    if (!StringFromGUID2(id, key + 6, 40))
         return E_FAIL;
     if (!install)
         return HRESULT_FROM_WIN32(RegDeleteTreeW(HKEY_CLASSES_ROOT, key));
@@ -124,9 +125,9 @@ STDAPI DllGetClassObject(REFCLSID cls, REFIID iid, void **out) {
     if (!out)
         return E_POINTER;
     *out = nullptr;
-    if (cls != pfvr::frcId)
+    if (cls != pfvr::frcId && cls != pfvr::frcPageId)
         return CLASS_E_CLASSNOTAVAILABLE;
-    auto *factory = new (std::nothrow) Factory;
+    auto *factory = new (std::nothrow) Factory(cls == pfvr::frcPageId);
     if (!factory)
         return E_OUTOFMEMORY;
     const HRESULT hr = factory->QueryInterface(iid, out);
@@ -136,11 +137,13 @@ STDAPI DllGetClassObject(REFCLSID cls, REFIID iid, void **out) {
 
 STDAPI DllRegisterServer() {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    HRESULT hr = registerClass(true);
+    HRESULT hr = registerClass(pfvr::frcPageId, true);
+    if (SUCCEEDED(hr))
+        hr = registerClass(pfvr::frcId, true);
     if (SUCCEEDED(hr))
         hr = registerFilter(true);
     if (FAILED(hr))
-        registerClass(false);
+        registerClass(pfvr::frcId, false);
     if (SUCCEEDED(init))
         CoUninitialize();
     return hr;
@@ -150,7 +153,9 @@ STDAPI DllUnregisterServer() {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     HRESULT hr = registerFilter(false);
     if (SUCCEEDED(hr))
-        hr = registerClass(false);
+        hr = registerClass(pfvr::frcId, false);
+    if (SUCCEEDED(hr))
+        hr = registerClass(pfvr::frcPageId, false);
     if (SUCCEEDED(init))
         CoUninitialize();
     return hr;

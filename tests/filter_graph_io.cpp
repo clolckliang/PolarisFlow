@@ -572,7 +572,8 @@ AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header) {
 }
 
 // Builds one graph, pushes `count` frames and returns what the sink saw.
-Recorder runGraph(int count, bool passthrough, bool flushAfter) {
+Recorder runGraph(int count, bool passthrough, bool flushAfter,
+                  pfvr::FrcCounters *counters = nullptr) {
     Recorder recorder;
     IGraphBuilder *graph = nullptr;
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
@@ -626,6 +627,14 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter) {
     }
     check(input->EndOfStream(), "end of stream");
 
+    if (counters) {
+        pfvr::IFrcStatus *status = nullptr;
+        if (SUCCEEDED(filter->QueryInterface(pfvr::frcStatusId,
+                                             reinterpret_cast<void **>(&status)))) {
+            status->Read(counters);
+            status->Release();
+        }
+    }
     memory->Release();
     input->Release();
     output->Release();
@@ -639,8 +648,12 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter) {
 void passthroughGraph() {
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "0");
-    const auto recorder = runGraph(5, true, false);
+    pfvr::FrcCounters counters{};
+    const auto recorder = runGraph(5, true, false, &counters);
     require(recorder.records.size() == 5, "passthrough forwards every frame");
+    require(counters.interpolation == 0, "passthrough reports interpolation off");
+    require(counters.framesIn == 5 && counters.framesOut == 5 && counters.dropped == 0,
+            "passthrough counters");
     for (std::size_t i = 0; i < recorder.records.size(); ++i) {
         require(recorder.records[i].start == REFERENCE_TIME(i) * 416667,
                 "passthrough keeps source timestamps");
@@ -651,8 +664,13 @@ void passthroughGraph() {
 void interpolationGraph() {
     _putenv_s("POLARISFLOW_FRC", "1");
     _putenv_s("POLARISFLOW_FRC_GPU", "0");
-    const auto recorder = runGraph(24, false, false);
+    pfvr::FrcCounters cpuCounters{};
+    const auto recorder = runGraph(24, false, false, &cpuCounters);
     require(recorder.records.size() == 60, "24 -> 60 emits 60 frames through the graph");
+    require(cpuCounters.interpolation == 1, "interpolation is reported");
+    require(cpuCounters.framesIn == 24 && cpuCounters.framesOut == 60 && cpuCounters.dropped == 0,
+            "interpolation counters");
+    require(cpuCounters.accelerated == 0, "CPU run reports the CPU backend");
     require(recorder.records.front().start == 0, "first output starts at zero");
     for (std::size_t i = 1; i < recorder.records.size(); ++i) {
         const auto step = recorder.records[i].start - recorder.records[i - 1].start;
@@ -663,7 +681,10 @@ void interpolationGraph() {
 
     // The GPU backend must produce the same frames as the CPU reference.
     _putenv_s("POLARISFLOW_FRC_GPU", "1");
-    const auto accelerated = runGraph(24, false, false);
+    pfvr::FrcCounters gpuCounters{};
+    const auto accelerated = runGraph(24, false, false, &gpuCounters);
+    require(gpuCounters.framesIn == 24 && gpuCounters.framesOut == 60,
+            "accelerated backend keeps the frame counts");
     require(accelerated.records.size() == recorder.records.size(),
             "accelerated backend keeps the frame count");
     for (std::size_t i = 0; i < recorder.records.size(); ++i) {
@@ -677,9 +698,12 @@ void interpolationGraph() {
 void flushGraph() {
     _putenv_s("POLARISFLOW_FRC", "1");
     _putenv_s("POLARISFLOW_FRC_GPU", "0");
-    const auto recorder = runGraph(3, false, true);
+    pfvr::FrcCounters counters{};
+    const auto recorder = runGraph(3, false, true, &counters);
     require(recorder.records.size() == 8, "flush restarts the cadence");
     require(recorder.records.front().start == 0, "timestamps restart after flush");
+    // Three frames before the flush emit six slots; the three after emit eight.
+    require(counters.framesIn == 6 && counters.framesOut == 14, "flush counters");
 }
 } // namespace
 

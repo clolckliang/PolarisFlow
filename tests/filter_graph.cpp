@@ -178,6 +178,38 @@ void filterSurface() {
     type.subtype = MEDIASUBTYPE_RGB32;
     require(output->QueryAccept(&type) == S_FALSE, "RGB32 rejected");
 
+    ISpecifyPropertyPages *pages = nullptr;
+    require(SUCCEEDED(filter->QueryInterface(IID_ISpecifyPropertyPages,
+                                             reinterpret_cast<void **>(&pages))),
+            "property pages");
+    CAUUID list{};
+    require(SUCCEEDED(pages->GetPages(&list)) && list.cElems == 1 &&
+                list.pElems[0] == pfvr::frcPageId,
+            "page id");
+    CoTaskMemFree(list.pElems);
+    pages->Release();
+
+    IPropertyPage *page = nullptr;
+    require(SUCCEEDED(pfvr::createPage(IID_IPropertyPage, reinterpret_cast<void **>(&page))),
+            "create page");
+    PROPPAGEINFO pageInfo{};
+    require(SUCCEEDED(page->GetPageInfo(&pageInfo)) && pageInfo.pszTitle &&
+                wcscmp(pageInfo.pszTitle, L"PolarisFlow FRC") == 0,
+            "page title");
+    CoTaskMemFree(pageInfo.pszTitle);
+    page->Release();
+
+    pfvr::IFrcStatus *status = nullptr;
+    require(SUCCEEDED(filter->QueryInterface(pfvr::frcStatusId,
+                                             reinterpret_cast<void **>(&status))),
+            "status interface");
+    pfvr::FrcCounters counters{};
+    require(SUCCEEDED(status->Read(&counters)), "read counters");
+    require(counters.interpolation == 0, "interpolation is off by default");
+    require(counters.sourceNum > 0 && counters.targetNum == 60, "rates are reported");
+    require(wcslen(counters.backend) > 0, "backend is reported");
+    status->Release();
+
     output->Release();
     input->Release();
     pins->Release();

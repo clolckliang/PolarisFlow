@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <olectl.h>
 #include <string>
 #include <strsafe.h>
 
@@ -23,6 +24,17 @@ constexpr wchar_t pinIn[] = L"Input";
 constexpr wchar_t pinOut[] = L"Output";
 constexpr wchar_t filterName[] = L"PolarisFlow FRC";
 std::atomic<long> live{0};
+
+std::wstring widen(const char *text) {
+    if (!text)
+        return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+    if (size <= 1)
+        return {};
+    std::wstring out(std::size_t(size - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, out.data(), size);
+    return out;
+}
 
 struct Format {
     Size size{0, 0};
@@ -262,6 +274,7 @@ class Filter final : public IBaseFilter {
     void onFlush(bool begin);
     void onNewSegment();
     HRESULT configure(const AM_MEDIA_TYPE *type);
+    void counters(pfvr::FrcCounters &out) const;
     bool enabled() const { return enabled_; }
 
     InputPin *input() const { return input_; }
@@ -280,13 +293,13 @@ class Filter final : public IBaseFilter {
     OutputPin *output_ = nullptr;
     CpuMatcher cpu_;
     std::unique_ptr<Matcher> matcher_;
-    std::string backend_ = "cpu";
+    std::wstring backend_ = L"cpu";
     Format format_;
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
     bool flushing_ = false;
     bool enabled_ = false;
-    std::uint64_t dropped_ = 0, delivered_ = 0;
+    std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
 };
 
 // ---------------------------------------------------------------- pins
@@ -588,14 +601,14 @@ Filter::Filter() {
     if (wantGpu) {
         try {
             matcher_ = make_vulkan();
-            backend_ = "vulkan";
+            backend_ = L"vulkan";
         } catch (const std::exception &error) {
-            backend_ = std::string("cpu (") + error.what() + ")";
+            backend_ = L"cpu (" + widen(error.what()) + L")";
         }
     }
 #else
     if (wantGpu)
-        backend_ = "cpu (no PF_VULKAN)";
+        backend_ = L"cpu (no PF_VULKAN)";
 #endif
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
@@ -614,10 +627,212 @@ Filter::~Filter() {
     --live;
 }
 
+class Pages final : public ISpecifyPropertyPages {
+    std::atomic<ULONG> refs_{1};
+    ~Pages() = default;
+
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_ISpecifyPropertyPages)
+            return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE GetPages(CAUUID *out) override {
+        if (!out)
+            return E_POINTER;
+        out->pElems = static_cast<GUID *>(CoTaskMemAlloc(sizeof(GUID)));
+        if (!out->pElems)
+            return E_OUTOFMEMORY;
+        out->pElems[0] = pfvr::frcPageId;
+        out->cElems = 1;
+        return S_OK;
+    }
+};
+
+class Status final : public pfvr::IFrcStatus {
+    std::atomic<ULONG> refs_{1};
+    Filter *owner_;
+    ~Status() { owner_->Release(); }
+
+  public:
+    explicit Status(Filter *owner) : owner_(owner) { owner_->AddRef(); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != pfvr::frcStatusId)
+            return E_NOINTERFACE;
+        *out = static_cast<pfvr::IFrcStatus *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE Read(pfvr::FrcCounters *out) override {
+        if (!out)
+            return E_POINTER;
+        *out = {};
+        owner_->counters(*out);
+        return S_OK;
+    }
+};
+
+// Read-only page: backend, rates and counters. Reopen it to refresh.
+class Page final : public IPropertyPage {
+    std::atomic<ULONG> refs_{1};
+    IUnknown *owner_ = nullptr;
+    IPropertyPageSite *site_ = nullptr;
+    HWND window_ = nullptr;
+    ~Page() {
+        Deactivate();
+        SetObjects(0, nullptr);
+        SetPageSite(nullptr);
+    }
+
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IPropertyPage)
+            return E_NOINTERFACE;
+        *out = static_cast<IPropertyPage *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE SetPageSite(IPropertyPageSite *next) override {
+        if (next)
+            next->AddRef();
+        if (site_)
+            site_->Release();
+        site_ = next;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetObjects(ULONG count, IUnknown **targets) override {
+        if (count > 1 || (count && !targets))
+            return E_INVALIDARG;
+        IUnknown *next = count ? targets[0] : nullptr;
+        if (next)
+            next->AddRef();
+        if (owner_)
+            owner_->Release();
+        owner_ = next;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPageInfo(PROPPAGEINFO *info) override {
+        if (!info)
+            return E_POINTER;
+        *info = {};
+        info->cb = sizeof(*info);
+        info->size = {480, 200};
+        const wchar_t title[] = L"PolarisFlow FRC";
+        info->pszTitle = static_cast<wchar_t *>(CoTaskMemAlloc(sizeof(title)));
+        if (!info->pszTitle)
+            return E_OUTOFMEMORY;
+        std::memcpy(info->pszTitle, title, sizeof(title));
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Activate(HWND parent, LPCRECT rect, BOOL) override {
+        if (!parent || !rect)
+            return E_INVALIDARG;
+        if (window_)
+            return E_UNEXPECTED;
+        pfvr::FrcCounters counters{};
+        pfvr::IFrcStatus *status = nullptr;
+        if (owner_ &&
+            SUCCEEDED(owner_->QueryInterface(pfvr::frcStatusId,
+                                             reinterpret_cast<void **>(&status)))) {
+            status->Read(&counters);
+            status->Release();
+        }
+        wchar_t text[1024]{};
+        StringCchPrintfW(
+            text, 1024,
+            L"PolarisFlow FRC\r\n\r\n"
+            L"Interpolation: %ls\r\n"
+            L"Backend: %ls%ls\r\n"
+            L"Transport: system memory NV12\r\n"
+            L"Rate: %d/%d -> %d/%d fps\r\n"
+            L"Frames in %llu, out %llu, dropped %llu\r\n\r\n"
+            L"Set POLARISFLOW_FRC=1 before launching the player to enable synthesis.\r\n"
+            L"Reopen this page to refresh.",
+            counters.interpolation ? L"on" : L"off", counters.backend,
+            counters.accelerated ? L" (GPU)" : L"", counters.sourceNum, counters.sourceDen,
+            counters.targetNum, counters.targetDen,
+            static_cast<unsigned long long>(counters.framesIn),
+            static_cast<unsigned long long>(counters.framesOut),
+            static_cast<unsigned long long>(counters.dropped));
+        window_ = CreateWindowExW(0, L"STATIC", text, WS_CHILD | SS_LEFT | SS_NOPREFIX, rect->left,
+                                  rect->top, rect->right - rect->left, rect->bottom - rect->top,
+                                  parent, nullptr, nullptr, nullptr);
+        if (!window_)
+            return E_FAIL;
+        SendMessageW(window_, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Deactivate() override {
+        if (window_)
+            DestroyWindow(window_);
+        window_ = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Show(UINT command) override {
+        if (!window_)
+            return E_UNEXPECTED;
+        ShowWindow(window_, command);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Move(LPCRECT rect) override {
+        if (!rect || !window_)
+            return E_POINTER;
+        return MoveWindow(window_, rect->left, rect->top, rect->right - rect->left,
+                          rect->bottom - rect->top, TRUE)
+                   ? S_OK
+                   : E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE IsPageDirty() override { return S_FALSE; }
+    HRESULT STDMETHODCALLTYPE Apply() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Help(LPCOLESTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE TranslateAccelerator(MSG *) override { return S_FALSE; }
+};
+
 HRESULT Filter::QueryInterface(REFIID iid, void **out) {
     if (!out)
         return E_POINTER;
     *out = nullptr;
+    if (iid == IID_ISpecifyPropertyPages) {
+        *out = static_cast<ISpecifyPropertyPages *>(new (std::nothrow) Pages);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    if (iid == pfvr::frcStatusId) {
+        *out = static_cast<pfvr::IFrcStatus *>(new (std::nothrow) Status(this));
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
         return E_NOINTERFACE;
@@ -652,13 +867,30 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
     return S_OK;
 }
 
+void Filter::counters(pfvr::FrcCounters &out) const {
+    out.framesIn = framesIn_.load();
+    out.framesOut = framesOut_.load();
+    out.dropped = dropped_.load();
+    out.sourceNum = source_.num;
+    out.sourceDen = source_.den;
+    out.targetNum = target_.num;
+    out.targetDen = target_.den;
+    out.interpolation = enabled_ ? 1 : 0;
+    out.accelerated = backend_ == L"vulkan" ? 1 : 0;
+    wcsncpy_s(out.backend, backend_.c_str(), _TRUNCATE);
+}
+
 HRESULT Filter::onSample(IMediaSample *sample) {
     if (flushing_ || !format_.valid)
         return S_FALSE;
+    ++framesIn_;
     if (!enabled_) {
         // Passthrough keeps the decoder's own sample, timestamps and flags.
         const HRESULT hr = output_->forward(sample);
-        ++(SUCCEEDED(hr) ? delivered_ : dropped_);
+        if (SUCCEEDED(hr))
+            ++framesOut_;
+        else
+            ++dropped_;
         return S_OK;
     }
     BYTE *data = nullptr;
@@ -672,7 +904,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
                         if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
                             ++dropped_;
                         else
-                            ++delivered_;
+                            ++framesOut_;
                     });
     return S_OK;
 }
@@ -684,7 +916,7 @@ HRESULT Filter::onEndOfStream() {
             if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
                 ++dropped_;
             else
-                ++delivered_;
+                ++framesOut_;
         });
     }
     IPin *peer = output_->peer();
@@ -873,5 +1105,17 @@ HRESULT createFilter(REFIID iid, void **out) {
 
 long liveObjects() {
     return live.load();
+}
+
+HRESULT createPage(REFIID iid, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    auto *page = new (std::nothrow) Page;
+    if (!page)
+        return E_OUTOFMEMORY;
+    const HRESULT hr = page->QueryInterface(iid, out);
+    page->Release();
+    return hr;
 }
 } // namespace pfvr
