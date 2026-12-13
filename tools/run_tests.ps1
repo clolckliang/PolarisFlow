@@ -74,6 +74,14 @@ if ($sdk -and (Test-Path (Join-Path $sdk 'Bin\glslangValidator.exe'))) {
 Write-Host "CMake: $cmake"
 Write-Host "Generator: $generator"
 
+# Keep CTest on the interpreter that has the Python extras (numpy for metrics).
+$pythonFlag = @()
+$python = Get-Command python -ErrorAction SilentlyContinue
+if ($python) {
+    $pythonFlag = @("-DPython3_EXECUTABLE=$($python.Source)")
+    Write-Host "Python: $($python.Source)"
+}
+
 # --- 临时目录 --------------------------------------------------------------
 $tmp = Join-Path $repo 'build-vk\.ctest-tmp'
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -87,14 +95,14 @@ Push-Location $repo
 try {
     if (-not $SkipBuild) {
         Write-Host "`n== 构建 CPU =="
-        & $cmake -S . -B build -G $generator -A x64
+        & $cmake -S . -B build -G $generator -A x64 @pythonFlag
         & $cmake --build build --config Release --parallel
         if ($LASTEXITCODE -ne 0) { throw 'CPU 构建失败' }
 
         if ($sdk) {
             Write-Host "`n== 构建 Vulkan + MPC-VR =="
             & $cmake -S . -B build-vk -G $generator -A x64 `
-                -DPF_VULKAN=ON -DPF_GPU_TESTS=ON -DPF_MPCVR=ON
+                -DPF_VULKAN=ON -DPF_GPU_TESTS=ON -DPF_MPCVR=ON @pythonFlag
             & $cmake --build build-vk --config Release --parallel
             if ($LASTEXITCODE -ne 0) { throw 'Vulkan 构建失败' }
         }
@@ -103,7 +111,7 @@ try {
             Write-Host "`n== 构建 DirectShow 插帧滤镜 =="
             $gpu = '-DPF_VULKAN=OFF'
             if ($sdk) { $gpu = '-DPF_VULKAN=ON' }
-            & $cmake -S . -B build-frc -G $generator -A x64 -DPF_FRC=ON $gpu
+            & $cmake -S . -B build-frc -G $generator -A x64 -DPF_FRC=ON $gpu @pythonFlag
             & $cmake --build build-frc --config Release --parallel
             if ($LASTEXITCODE -ne 0) { throw '滤镜构建失败' }
         }

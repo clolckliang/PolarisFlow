@@ -122,7 +122,7 @@ CfL / KrigBilateral 用亮度引导色度，成本低、对彩边和彩色文字
 
 **正确性**：三层——`core`/`cli` 单元与命令行；图级测试（假解码器 + Null Renderer）；CPU/Vulkan 逐字节对照（1080p 两组哈希 + 320×180）。
 
-**画质**：留出帧亮度/色度 PSNR（四组样片，规则见 [validation.md](validation.md)）+ 新增两项：遮挡区局部 PSNR、时序闪烁指标；再加与 MVUtensils、Bluesky FRC 的主观 A/B，样片用真实电影片段，不入库。
+**画质**：留出帧亮度/色度 PSNR（四组样片，规则见 [validation.md](validation.md)）+ 运动区局部 PSNR、时序比（实现见 [metrics.py](../tools/metrics.py) 与 validation 第 5 节，自检已进 CTest）；再加与 MVUtensils、Bluesky FRC 的主观 A/B，样片用真实电影片段，不入库。
 
 **性能**：每源帧间隔预算（41.67 ms）拆成 `pair` / `synthesis` / 回读 / 滤镜调度四段；同时记录 P50/P95 与 `above_41.67_ms`，以及播放器侧丢帧率。1080p 目标留 20% 余量，供 4K 输出与字幕占用。
 

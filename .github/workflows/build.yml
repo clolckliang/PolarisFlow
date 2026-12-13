@@ -10,13 +10,32 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
+  filter:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy
+      - run: cmake -S . -B build-frc -DPF_FRC=ON
+      - run: cmake --build build-frc --config Release --parallel
+      - run: ctest --test-dir build-frc -C Release --output-on-failure
   vulkan:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy
       - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev glslang-tools mesa-vulkan-drivers
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPF_VULKAN=ON -DPF_GPU_TESTS=ON
       - run: cmake --build build --parallel

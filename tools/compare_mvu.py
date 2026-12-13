@@ -9,6 +9,8 @@ import tempfile
 
 import numpy as np
 
+import metrics
+
 
 def reference(frames, source, target, pel, overlap, extra):
     import vapoursynth as vs
@@ -48,6 +50,10 @@ def evaluate(args, name, inputs, source, target, truth):
     # Output 60 is the final original. No tail padding contributes to the score.
     ratio = Fraction(target) / source
     held = np.arange(61) % ratio.numerator != 0
+    masks = [
+        metrics.motion_mask(inputs, t * ratio.denominator // ratio.numerator, 180)
+        for t in np.arange(61)
+    ]
     print(f"\n{name} {source}->{target} held={held.sum()}")
     print("truth", hashlib.sha256(truth.tobytes()).hexdigest())
     print("input", hashlib.sha256(inputs.tobytes()).hexdigest())
@@ -59,7 +65,10 @@ def evaluate(args, name, inputs, source, target, truth):
         ref = truth[held]
         y = psnr(test[:, :180], ref[:, :180])
         uv = psnr(test[:, 180:], ref[:, 180:])
-        print(f"{label:24} Y={y:.3f} UV={uv:.3f}")
+        occluded = metrics.masked_psnr(test[:, :180], ref[:, :180],
+                                       [masks[t] for t in np.arange(61)[held]])
+        flicker = metrics.temporal_ratio(truth, frames, np.arange(61)[held])
+        print(f"{label:24} Y={y:.3f} UV={uv:.3f} occ={occluded:.3f} flicker={flicker:.3f}")
 
     report("hold", inputs[np.arange(61) * ratio.denominator // ratio.numerator])
     with tempfile.TemporaryDirectory() as root:

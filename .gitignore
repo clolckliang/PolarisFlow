@@ -9,3 +9,6 @@ CMakeUserPresets.json
 *.exe
 *.pdb
 *.log
+
+__pycache__/
+*.pyc

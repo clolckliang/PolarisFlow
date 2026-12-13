@@ -41,8 +41,10 @@ cmake --build build-vk --config Release --parallel
 
 ## 3. 测试矩阵
 
-CPU 构建：`core`、`benchmark-smoke`、`cli` 3/3 通过。
-全量构建：上述三项加 `gpu-parity`、`edition-timing`、`edition-overlay`、`adapter-com`，7/7 通过。
+CPU 构建：`core`、`benchmark-smoke`、`cli`、`metrics` 4/4 通过。
+全量构建：上述四项加 `gpu-parity`、`edition-timing`、`edition-overlay`、`adapter-com`，8/8 通过。
+
+`metrics` 需要 numpy，缺失时打印 `skip` 并以成功退出；它只校验指标函数本身，不读样片。
 
 两段 SPIR-V 均通过 `spirv-val`。`pf-ax-check PolarisFlow.ax --backend` 在已安装 x64 MPC-VR 后端、未注册本适配器的机器上报告 `Existing MPC-VR backend (no PTS probe)` 并通过。
 
