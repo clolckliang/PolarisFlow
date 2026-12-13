@@ -33,6 +33,20 @@ int mergeMinAverage() {
     return std::max(0, value);
 }
 
+int mergePoints() {
+    int value = 4;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_MERGE_POINTS") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_MERGE_POINTS"))
+        value = std::atoi(env);
+#endif
+    return value >= 4 ? 4 : 1;
+}
+
 // Each level is legal NV12. Only luma participates in the search.
 Frame reduce(Size s, View input, Size half) {
     Frame output(half.bytes(), 128);
@@ -61,9 +75,17 @@ void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coars
             static const int minAverage = mergeMinAverage();
             if (best.sad <= minAverage * w * h)
                 continue;
-            int gx = (x + block / 2) / (4 * scale) - 1, gy = (y + block / 2) / (4 * scale) - 1;
-            for (int j = std::max(0, gy); j <= std::min(gy + 1, rows - 1); ++j)
-                for (int i = std::max(0, gx); i <= std::min(gx + 1, cols - 1); ++i) {
+            static const int points = mergePoints();
+            int gx = (x + block / 2) / (4 * scale) - 1;
+            int gy = (y + block / 2) / (4 * scale) - 1;
+            if (points < 4) {
+                gx += 1;
+                gy += 1;
+            }
+            const int gxEnd = points < 4 ? gx : gx + 1;
+            const int gyEnd = points < 4 ? gy : gy + 1;
+            for (int j = std::max(0, gy); j <= std::min(gyEnd, rows - 1); ++j)
+                for (int i = std::max(0, gx); i <= std::min(gxEnd, cols - 1); ++i) {
                     auto m = coarse[j * cols + i];
                     int dx = m.x * scale / 2, dy = m.y * scale / 2;
                     if (std::abs(dx) > limit || std::abs(dy) > limit || x + dx < 0 ||
