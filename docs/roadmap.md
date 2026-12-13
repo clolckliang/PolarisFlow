@@ -108,7 +108,7 @@ CfL / KrigBilateral 用亮度引导色度，成本低、对彩边和彩色文字
 
 | 里程碑 | 目标 | 主要交付 | 验收 | 预估 |
 | --- | --- | --- | --- | ---: |
-| M2 | 滤镜骨架 | `PolarisFlowFRC.ax`（sysmem NV12）、复用 `Cadence`、flush/seek、透传、[安装与检查脚本](../tools/install_frc.ps1) | 图级测试（含真实 `IGraphBuilder` 连接）：24→60、时间戳序列、flush 后归零、EOS 均已通过；**实播待做**，步骤见 [frc-quickstart](frc-quickstart.md) | 3–5 天 |
+| M2 | 滤镜骨架 | `PolarisFlowFRC.ax`（sysmem NV12）、`PolarisFlowRenderer.ax`（渲染器包装）、复用 `Cadence`、flush/seek、透传、[安装与检查脚本](../tools/install_frc.ps1) | 图级测试（真实 `IGraphBuilder`）：24→60、时间戳、flush、EOS 通过；**2026-12-13 PotPlayer 实播通过**（渲染器包装、24→60、Vulkan、零丢帧），seek 时间戳与窗口 resize 已修，记录见 [validation.md](validation.md) §6 | 3–5 天（已完成） |
 | M3 | 零拷贝 | DXVA2/D3D11 分配器、Vulkan 外部内存、回退路径 | 无整帧往返；两路径哈希一致。滤镜已在 GPU 上跑（系统内存帧，CPU/Vulkan 输出一致），差值只剩传输 | 5–8 天 |
 | M4 | 实机实时化 | RX 590 分段计时、pyramid `pair` 优化 | interval p95 ≤ 41.67 ms（1080p 24→60） | 5–8 天 |
 | M5 | 画质：遮挡与切镜 | 遮挡 mask、切镜运动一致性判据 | bikes ≥ 27.9 dB（差 MVU < 0.5），四组不退化 | 8–12 天 |
@@ -151,6 +151,6 @@ CfL / KrigBilateral 用亮度引导色度，成本低、对彩边和彩色文字
 2. 构建：`renderer/CMakeLists.txt` 增加 `pf-frc` 目标，输出 `PolarisFlowFRC.ax`，保留现有 `PolarisFlow.ax`。
 3. 测试：`tests/filter_graph.cpp` 用假解码器 + Null Renderer 跑 24→60、flush/seek、异常透传；无 GPU 可跑。
 4. 文档：`docs/mpcvr.md` 增加滤镜安装与选择说明；`docs/plan-v0.4.md` 的 P1 部分随实现更新。
-5. 收尾：一次真实 PotPlayer 实播，记录设备、驱动、丢帧与主观观感。
+5. 收尾：真实 PotPlayer 实播 ✅（2026-12-13，渲染器包装方案，记录见 validation.md §6）。
 
 M2 完成后立刻回到决策门 G1：先在 RX 590 上量出内存路径的真实开销，再决定 M3 的零拷贝范围。
