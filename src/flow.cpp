@@ -221,27 +221,43 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
                 const Motion &forward = fields_.forward[index];
                 const int x = bx * 8, y = by * 8;
                 const int w = std::min(8, s.width - x), h = std::min(8, s.height - y);
-                const int dx = forward.x / grid_.pel, dy = forward.y / grid_.pel;
-                if (x + dx < 0 || y + dy < 0 || x + dx + w > s.width ||
-                    y + dy + h > s.height)
+                double gradient = 0;
+                for (int v = 0; v < h; ++v)
+                    for (int u = 0; u + 1 < w; ++u)
+                        gradient +=
+                            std::abs(a_[(y + v) * s.width + x + u + 1] - a_[(y + v) * s.width + x + u]);
+                if (gradient / (w * h) < 2)
                     continue;
-                long sumA = 0, sumB = 0;
-                for (int v = 0; v < h; ++v)
-                    for (int u = 0; u < w; ++u) {
-                        sumA += a_[(y + v) * s.width + x + u];
-                        sumB += b_[(y + dy + v) * s.width + x + dx + u];
+                // The chosen vector can be a spurious low-SAD match on periodic
+                // texture, so also try zero displacement.
+                const std::array<std::pair<int, int>, 2> candidates{{
+                    {forward.x / grid_.pel, forward.y / grid_.pel}, {0, 0}}};
+                bool matched = false;
+                for (const auto &[dx, dy] : candidates) {
+                    if (x + dx < 0 || y + dy < 0 || x + dx + w > s.width ||
+                        y + dy + h > s.height)
+                        continue;
+                    long sumA = 0, sumB = 0;
+                    for (int v = 0; v < h; ++v)
+                        for (int u = 0; u < w; ++u) {
+                            sumA += a_[(y + v) * s.width + x + u];
+                            sumB += b_[(y + dy + v) * s.width + x + dx + u];
+                        }
+                    const double meanA = double(sumA) / (w * h);
+                    const double meanB = double(sumB) / (w * h);
+                    double normalized = 0;
+                    for (int v = 0; v < h; ++v)
+                        for (int u = 0; u < w; ++u) {
+                            const int av = a_[(y + v) * s.width + x + u];
+                            const int bv = b_[(y + dy + v) * s.width + x + dx + u];
+                            normalized += std::abs(int(av - meanA) - int(bv - meanB));
+                        }
+                    if (normalized / (w * h) <= 6) {
+                        matched = true;
+                        break;
                     }
-                const double meanA = double(sumA) / (w * h), meanB = double(sumB) / (w * h);
-                double normalized = 0, gradient = 0;
-                for (int v = 0; v < h; ++v)
-                    for (int u = 0; u < w; ++u) {
-                        const int av = a_[(y + v) * s.width + x + u];
-                        const int bv = b_[(y + dy + v) * s.width + x + dx + u];
-                        normalized += std::abs(int(av - meanA) - int(bv - meanB));
-                        if (u + 1 < w)
-                            gradient += std::abs(a_[(y + v) * s.width + x + u + 1] - av);
-                    }
-                if (normalized / (w * h) <= 6 && gradient / (w * h) >= 2)
+                }
+                if (matched)
                     good += 1;
             }
         const std::size_t count = fields_.forward.size();
