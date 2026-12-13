@@ -1,0 +1,59 @@
+# MVUtensils 实现研究（M5 参考）
+
+对象：<https://github.com/myrsloik/mvutensils>，commit `858d6c9`（2026-11-17）。
+本地参考副本在 `build-ref/mvutensils`（不入库）。它是 VapourSynth 插件，也是 [compare_mvu.py](../tools/compare_mvu.py) 里 MVU 基准的来源。我们与它的差距不是单一技巧，而是运动场的构造方式。
+
+## 1. 管线
+
+`Super` → `Analyse`（可再 `Recalculate`）→ `FlowFPS` / `FlowInter`。
+
+- **Super**（`SuperPyramid.cpp`）：给帧加 pad、按 `pel` 生成子像素平面（1/2/4，`sharp`=双线性/双三次/Wiener），并建立**层级金字塔**（降采样滤波可选平均/双线性/三次）。
+- **Analyse**（`MotionBlockPyramid.cpp`）：在金字塔上从粗到细估计块运动，输出块网格向量 + SAD。
+- **FlowFPS/FlowInter**（`FlowFPS.cpp`/`FlowInter.cpp`）：投影向量、生成遮挡掩码、升采样掩码、按掩码混合两个方向。
+
+## 2. Analyse 的关键设计（差距的核心）
+
+1. **层级搜索**：粗层总是**穷举**，`searchparam` 默认 2（粗层 2 像素 = 细层 2ⁿ 像素），所以有效搜索范围随层数指数增长；最细层才用快速搜索（hex/UMH/菱形/穷举）加 `pelsearch`（默认 ±1 像素）。
+2. **预测器**（`MotionBlockLevel::FetchPredictors`, L420）：左、上、右上邻块向量取**分量中值**作为主预测器；另有零向量、全局平移（`EstimateGlobalMVDoubled`）、父层插值预测器（`InterpolatePredictorsFromParent`, L15）。候选先按代价比较，再搜索。
+3. **一致性代价**（`MotionDistorsion`, L284）：
+   `cost(v) = λ·|v − predictor|² / 256 + SAD(v) (+ 色度 SAD) + 惩罚`
+   其中 `penalty = pnew·SAD/256`（新候选）、`pzero`/`pglobal` 分别给零向量和全局向量。λ=`mvlambda`（默认 1000，按 8×8 归一化），并用 `lsad` 自适应：匹配好的块强约束、匹配差的块（遮挡/新细节）放松。**这使得场平滑、物理一致，正是插值想要的**；`mvlambda=0` 才退化成纯最小 SAD。
+4. **坏块二次搜索**：`badsad`/`badrange`（默认 10000/24）对匹配极差的块再做一次大范围搜索。
+5. **trymany**：保留多个候选（可在最细层也开），`meander` 蛇形扫描提高预测器命中率。
+6. **子像素**：`pel` 1/2/4，`RescaleToPel`（L1079）保证跨层取整方向一致；Wiener 插值比我们的 2×2 平均锐利。
+7. **Overlap**：块重叠 ≤ 半块（典型 8×8 块 + 4 重叠），重叠块在补偿时窗函数融合，场更平滑。
+
+## 3. 遮挡与混合（FlowFPS/FlowInter）
+
+- **遮挡掩码**（`MotionBlockPyramid::MakeVectorOcclusionMask`, L1916）：不看前后向一致性，而是看**相邻块向量的收敛/发散**——`vx(右) < vx(左)` 时按差值在中间画遮挡带，覆盖范围按 `motion × time` 展开；`ml` 控制归一化强度，`gamma` 调曲线；`extramask` 再用前后各一帧的向量做第二遍。
+- **掩码升采样**：`MaskResizer` 把块级掩码按块几何升到像素域（tile 化），而不是最近邻放大。
+- **混合**：补偿时按掩码选择前/后方向，并对遮挡区做 blend；切镜用 `SCDetection`（向量/SAD 统计，`thscd1/thscd2`）。
+
+## 4. 与 PolarisFlow 的对照
+
+| 维度 | MVUtensils | 我们（当前） |
+| --- | --- | --- |
+| 搜索范围 | 金字塔粗层穷举，等效范围指数级 | 单层 ±radius 穷举（默认 6） |
+| 预测器 | 零/全局/邻块中值/父层，带惩罚 | 无 |
+| 一致性 | `λ·|v−pred|²` + `lsad` 自适应 | 无（纯最小 SAD） |
+| 坏块 | `badsad` 二次大范围搜索 | 无 |
+| 子像素 | pel 1/2/4，Wiener 插值 | pel 2，2×2 平均 |
+| Overlap | 有，窗函数融合 | 无（Dense 仅 stride 4） |
+| 遮挡 | 块级发散掩码 + 升采样 + 单侧混合 | 双向加权投影（trust）；后处理实验全部失败 |
+| 切镜 | 向量/SAD 统计 | luma 直方图 TV 距离 |
+
+这解释了 §5.4 的负面结果：我们的场本身是纯最小 SAD 的噪声场，在噪声场上做遮挡后处理不会有效；MVU 先得到平滑一致的场，遮挡掩码才有意义。
+
+## 5. 建议的推进顺序（每项都先用 env 门控 + `compare_mvu --clip/--mode` 验证）
+
+1. **P1 一致性约束 + 预测器**（预期收益最大）：实现邻块中值预测器、零向量、全局平移预测器；搜索时按 `cost = λ·|v−pred|²/256 + SAD` 比较，`lsad` 自适应；λ 默认先取 0（不改基线），实验取 1000/2000。
+2. **P2 Overlap 窗口化**：stride 4 的块向量在合成时按半块余弦窗加权，替代当前的最近邻/双线性单元插值。
+3. **P3 发散型遮挡掩码**：按 MVU 的 `MakeVectorOcclusionMask` 思路在块网格上算遮挡带，升采样后做单侧混合；与 P1 配套才有意义。
+4. **P4 子像素/插值质量**：quarter-pel + 更锐利的子像素插值（先双三次，Wiener 需 6 tap）。
+
+风险与代价：P1 约增加 10–25% 搜索时间（多一次 SAD/候选），P2/P3 增加合成时间；都需要在 1080p 上重新测 p95 与 above_41.67_ms，最后才决定是否改默认。
+
+## 6. 代码位置索引（本地参考副本）
+
+- `src/MotionBlockPyramid.cpp:420` 预测器；`:284` 一致性代价；`:497`–`738` 各类搜索；`:773` PseudoEPZSearch；`:1916` 发散遮挡掩码；`:1036` SearchMVs。
+- `src/SuperPyramid.cpp` 金字塔与 pel 平面；`src/MaskResize.cpp` 掩码升采样；`src/FlowFPS.cpp:158`–`190` 掩码与混合；`src/SCDetection.cpp` 切镜。
