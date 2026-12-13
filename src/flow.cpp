@@ -18,6 +18,20 @@ bool hierarchicalProbe() {
     return env && std::atoi(env) != 0;
 #endif
 }
+
+int hierarchicalLimit() {
+    int value = 16;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_HIER_LIMIT") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_HIER_LIMIT"))
+        value = std::atoi(env);
+#endif
+    return std::min(64, std::max(1, value));
+}
 } // namespace
 int Size::pixels() const {
     if (width < 2 || height < 2 || width > 8192 || height > 8192 || width % 2 || height % 2)
@@ -82,7 +96,7 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     if (mode == Mode::Pyramid)
         extendSearch();
     if (mode == Mode::Balanced && hierarchicalProbe())
-        extendSearch(16);
+        extendSearch(hierarchicalLimit());
 }
 void Pair::verify(Size s, const Fields &fields, Search grid) {
     const int limit = grid.radius * grid.pel;
