@@ -147,6 +147,8 @@ PresentMon 行数约为交付帧数的 2 倍（混入播放器 UI/合成呈现�
 
 下一步（按 Codex 建议排序）：固定刷新率/减少重绘做对照；或在真实 Present 处记录 `frame_id`（需要改 MPCVR 二进制，任务书禁止改子模块，需另行决定）；或采用光电传感器/外部采集做最终验收。
 
+匹配器现在带合成数据自检：`python tools/pm_av_compare.py --selftest`。测试构造 10 次白闪、每帧两次 8.33 ms 间隔的 Present、已知 25 ms 视频延迟，匹配器恢复出 10 个唯一候选、均值 28 ms（在 ±5 ms 容差内）。自检只验证匹配逻辑与窗口/歧义处理，**不验证真实帧身份**。
+
 ## 4. 复现脚本（构建目录，未入库）
 
 - `build-frc/capture_audio.py`：loopback 录音并写 `epoch`。
