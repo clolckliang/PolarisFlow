@@ -3,6 +3,7 @@
 #include "polaris/vulkan.hpp"
 #endif
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -161,12 +162,45 @@ void parity(Matcher &matcher) {
             check(v == Motion{0, 0, 0}, "flat tie");
     }
 }
+
+void setCutMotion(const char *value) {
+#ifdef _MSC_VER
+    _putenv_s("POLARISFLOW_EXP_CUT_MOTION", value);
+#else
+    if (value && *value)
+        setenv("POLARISFLOW_EXP_CUT_MOTION", value, 1);
+    else
+        unsetenv("POLARISFLOW_EXP_CUT_MOTION");
+#endif
+}
+
+void motionCut() {
+    CpuMatcher matcher;
+    Size s{32, 16};
+    Frame a(s.bytes(), 128), b(s.bytes(), 128);
+    for (int y = 0; y < s.height; ++y)
+        for (int x = 0; x < s.width; ++x) {
+            const Byte value = Byte((x * 4 + y * 7) % 128);
+            a[y * s.width + x] = value;
+            b[y * s.width + x] = Byte(int(value) + 128);
+        }
+    setCutMotion("");
+    check(Pair(s, a, b, matcher).cut(), "flash is a histogram cut");
+    setCutMotion("1");
+    Pair relaxed(s, a, b, matcher);
+    check(!relaxed.cut(), "consistent motion overrides a flash");
+    check(relaxed.render(0) == a && relaxed.render(1) == b, "flash endpoints");
+    Frame black(s.bytes(), 16), white(s.bytes(), 235);
+    check(Pair(s, black, white, matcher).cut(), "real cut stays");
+    setCutMotion("");
+}
 } // namespace
 int main(int argc, char **argv) try {
     timing();
     fallback();
     CpuMatcher cpu;
     motion(cpu);
+    motionCut();
     parity(cpu);
 #ifdef PF_VULKAN
     if (argc == 2 && std::string_view(argv[1]) == "--vulkan") {

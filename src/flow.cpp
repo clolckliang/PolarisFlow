@@ -61,6 +61,18 @@ int coarseRadiusCap() {
 #endif
     return std::min(16, std::max(1, value));
 }
+
+bool cutMotionEnabled() {
+#ifdef _MSC_VER
+    char buffer[8]{};
+    size_t required = 0;
+    return getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_CUT_MOTION") == 0 &&
+           required && std::atoi(buffer) != 0;
+#else
+    const char *env = std::getenv("POLARISFLOW_EXP_CUT_MOTION");
+    return env && std::atoi(env) != 0;
+#endif
+}
 } // namespace
 Frame reduceFrame(Size s, View input, Size half) {
     Frame output(half.bytes(), 128);
@@ -168,9 +180,12 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     for (int bin = 0; bin < 32; ++bin)
         distance += std::abs(lanes[bin] + lanes[32 + bin] + lanes[64 + bin] + lanes[96 + bin]);
     cut_ = distance > 1.30 * s.pixels();
-    if (cut_)
-        return;
+    // Optional second opinion: a brightness flash changes the histogram but
+    // keeps motion consistent, so it should not be treated as a scene cut.
+    const bool motionCut = cutMotionEnabled();
     if (mode == Mode::Blend)
+        return;
+    if (cut_ && !motionCut)
         return;
     Search fine = grid_;
     if (mode == Mode::Pyramid)
@@ -193,6 +208,19 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
         // those vectors may exceed the fine search radius by design.
         for (auto &level : coarse_)
             verify(level.size, level.fields, level.grid);
+    }
+    if (motionCut) {
+        double consistent = 0, error = 0;
+        const std::size_t count = fields_.forward.size();
+        for (std::size_t block = 0; block < count; ++block) {
+            const Motion &forward = fields_.forward[block], &reverse = fields_.reverse[block];
+            const int cycle =
+                (std::abs(forward.x + reverse.x) + std::abs(forward.y + reverse.y)) / grid_.pel;
+            consistent += cycle <= 2;
+            error += (forward.sad + reverse.sad) / (2.0 * 64.0);
+        }
+        if (cut_ && count && consistent / count >= 0.6 && error / count <= 8)
+            cut_ = false;
     }
 }
 void Pair::verify(Size s, const Fields &fields, Search grid) {
@@ -268,4 +296,3 @@ Frame Pair::render(double t) const {
     return out;
 }
 } // namespace polaris
-
