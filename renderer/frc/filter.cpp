@@ -8,6 +8,7 @@
 #include "frc/page_draft.hpp"
 #include "frc/instance_registry.hpp"
 #include "frc/saved_config.hpp"
+#include "frc/control_channel.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -977,6 +978,8 @@ class Filter final : public IBaseFilter,
                               pfvr::FrcValidationV1 &result);
     bool rebuildPipelineLocked(const pfvr::FrcConfigV1 &config);
     void publishInstance();
+    void startChannel();
+    pfvr::ChannelServer channel_;
     void noteSynthesisFailure(const wchar_t *reason);
     std::mutex healthLock_;
     std::wstring failureReason_;
@@ -1524,6 +1527,7 @@ Filter::Filter() {
                                          : pfvr::frcSourceDefault;
     injectSynthesisFailure_ = std::getenv("POLARISFLOW_FRC_TEST_SYNTH_FAIL") != nullptr;
     publishInstance();
+    startChannel();
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
     if (!input_ || !output_)
@@ -1531,6 +1535,7 @@ Filter::Filter() {
 }
 
 Filter::~Filter() {
+    channel_.stop();
     pfvr::removeInstance(GetCurrentProcessId(), instanceId_);
 #ifdef PF_RENDERER_MODE
     if (osd_) {
@@ -2691,6 +2696,27 @@ HRESULT Filter::SaveForNextLaunch(const pfvr::FrcConfigV1 *config, pfvr::FrcAppl
     result->revision = saved.revision;
     wcscpy_s(result->reason, L"saved for next launch");
     return S_OK;
+}
+
+void Filter::startChannel() {
+    if (channel_.running())
+        return;
+    channel_.start(
+        GetCurrentProcessId(), instanceId_,
+        [this](std::uint32_t command, pfvr::ChannelResponse &response) {
+            if (command == pfvr::channelGetActive) {
+                response.active.size = sizeof(response.active);
+                GetActive(&response.active);
+            } else if (command == pfvr::channelGetHealth) {
+                response.health.size = sizeof(response.health);
+                GetHealth(&response.health);
+            } else if (command == pfvr::channelGetOsd) {
+                response.osd.size = sizeof(response.osd);
+                GetOsdState(&response.osd);
+            } else {
+                response.status = 1;
+            }
+        });
 }
 
 void Filter::publishInstance() {
@@ -3994,6 +4020,7 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
 HRESULT Filter::Stop() {
     trace().add(traceStop, traceId_);
     diagAdd(diagStop);
+    channel_.stop();
     pfvr::removeInstance(GetCurrentProcessId(), instanceId_);
     {
         std::lock_guard<std::mutex> lock(diagLock_);
@@ -4041,6 +4068,7 @@ HRESULT Filter::Pause() {
 
 HRESULT Filter::Run(REFERENCE_TIME tStart) {
     publishInstance();
+    startChannel();
     stalled_ = false;
     flushing_ = false;
     trace().add(traceRun, traceId_, tStart);

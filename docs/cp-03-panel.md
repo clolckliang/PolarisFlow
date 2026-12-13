@@ -37,6 +37,7 @@
 ```
 pf-panel --list                 # PID / instanceId / revision / 存活
 pf-panel --prune                # 清理已退出实例的握手文件
+pf-panel --query <pid> <id>     # 通过命名管道读取 active/health/osd
 pf-panel --export <preset>      # 把当前保存配置导出为预设
 pf-panel --import <preset>      # 校验并原子写入保存配置
 pf-panel --selftest             # 自检（CTest: panel-selftest）
@@ -57,3 +58,12 @@ pf-panel --selftest             # 自检（CTest: panel-selftest）
 - 目录与文件清理后输出 `panel selftest PASS`。
 
 CTest 现有 10 项（新增 `panel-selftest`）。
+
+## 只读本地通道
+
+- 管道名：`\\.\pipe\PolarisFlow-<pid>-<instanceId>`，每个实例一个服务端线程；
+- 协议 `PFCP` v1：固定 `ChannelRequest {magic,version,command}` → `ChannelResponse {status,active,health,osd}`；
+- 命令：`1 GetActive`、`2 GetHealth`、`3 GetOsdState`；未知命令返回 `status=1`；
+- 只读：服务端只调用三个查询方法，没有写入/Apply 命令；
+- 生命周期：实例构造/Run 启动，Stop/析构关闭；`channelQuery` 对 `FILE_NOT_FOUND/PIPE_BUSY` 短暂重试；
+- `controlChannel` 测试：active revision 匹配、health/osd 可读、未知命令被拒、Stop 后查询失败。

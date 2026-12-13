@@ -2,6 +2,7 @@
 // presets. The interactive panel and the per-instance channel come later.
 #include "frc/instance_registry.hpp"
 #include "frc/saved_config.hpp"
+#include "frc/control_channel.hpp"
 
 #include <cstdio>
 #include <string>
@@ -118,6 +119,32 @@ int wmain(int argc, wchar_t **argv) {
                      static_cast<unsigned long long>(removed));
         return 0;
     }
+    if (command == L"--query") {
+        if (argc < 4) {
+            std::puts("usage: pf-panel --query <pid> <instanceIdHex>");
+            return 2;
+        }
+        const std::uint32_t pid = static_cast<std::uint32_t>(_wtoi(argv[2]));
+        const std::uint64_t instanceId = _wcstoui64(argv[3], nullptr, 16);
+        pfvr::ChannelResponse active{};
+        pfvr::ChannelResponse health{};
+        pfvr::ChannelResponse osd{};
+        if (!pfvr::channelQuery(pid, instanceId, pfvr::channelGetActive, active) ||
+            !pfvr::channelQuery(pid, instanceId, pfvr::channelGetHealth, health) ||
+            !pfvr::channelQuery(pid, instanceId, pfvr::channelGetOsd, osd)) {
+            std::puts("channel unavailable (instance stopped or wrong id)");
+            return 1;
+        }
+        std::wprintf(L"active: revision=%u enabled=%u radius=%u gpu=%u source=%u\n",
+                     active.active.revision, active.active.config.enabled,
+                     active.active.config.radius, active.active.config.gpu,
+                     active.active.source);
+        std::wprintf(L"health: fallback=%u failures=%u reason=%ls\n", health.health.fallbackActive,
+                     health.health.synthesisFailures, health.health.reason);
+        std::wprintf(L"osd: enabled=%u visible=%u hotkey=%ls\n", osd.osd.enabled, osd.osd.visible,
+                     osd.osd.hotkey);
+        return 0;
+    }
     if (command == L"--export") {
         if (argument.empty()) {
             std::puts("usage: pf-panel --export <preset-path>");
@@ -147,6 +174,7 @@ int wmain(int argc, wchar_t **argv) {
         std::wprintf(L"imported preset from %ls\n", argument.c_str());
         return 0;
     }
-    std::puts("usage: pf-panel [--list|--prune|--selftest|--export <path>|--import <path>]");
+    std::puts("usage: pf-panel [--list|--prune|--selftest|--query <pid> <id>|"
+              "--export <path>|--import <path>]");
     return 2;
 }

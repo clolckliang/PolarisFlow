@@ -1,6 +1,7 @@
 // Drives the filter through a real DirectShow graph: fake upstream pin -> filter ->
 // recording sink. Covers connection, allocator negotiation, delivery, flush and EOS.
 #include "frc/filter.hpp"
+#include "frc/control_channel.hpp"
 #include "frc/instance_registry.hpp"
 #include "frc/page_draft.hpp"
 #include "frc/timing.hpp"
@@ -2027,6 +2028,44 @@ void instanceRegistry() {
     require(pfvr::listInstances().empty(), "all instance files removed after destruction");
     clearDirectory(L"pf-instances-test");
 }
+
+// CP-03: the read-only named-pipe channel answers active/health/osd and closes
+// when the instance stops.
+void controlChannel() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    const std::uint32_t pid = GetCurrentProcessId();
+    std::uint64_t instanceId = 0;
+    {
+        Harness harness;
+        pfvr::IFrcControl *control = nullptr;
+        check(harness.filter->QueryInterface(pfvr::frcControlId,
+                                             reinterpret_cast<void **>(&control)),
+              "channel control interface");
+        pfvr::FrcActiveV1 active{};
+        active.size = 0;
+        check(control->GetActive(&active), "channel active");
+        instanceId = active.config.instanceId;
+        pfvr::ChannelResponse response{};
+        require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetActive, response),
+                "channel answers GetActive");
+        require(response.status == 0 && response.active.revision == active.revision,
+                "channel active matches the filter");
+        require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetHealth, response) &&
+                    response.status == 0 && response.health.fallbackActive == 0,
+                "channel answers GetHealth");
+        require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetOsd, response) &&
+                    response.status == 0 && response.osd.enabled == 0,
+                "channel answers GetOsdState");
+        require(pfvr::channelQuery(pid, instanceId, 99, response) && response.status != 0,
+                "unknown channel command is rejected");
+        control->Release();
+        check(harness.filter->Stop(), "stop channel filter");
+    }
+    pfvr::ChannelResponse closed{};
+    require(!pfvr::channelQuery(pid, instanceId, pfvr::channelGetActive, closed),
+            "channel closes with the stopped instance");
+}
 } // namespace
 
 int main() {
@@ -2062,6 +2101,7 @@ int main() {
     pageDraftController();
     pageWindow();
     instanceRegistry();
+    controlChannel();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");
