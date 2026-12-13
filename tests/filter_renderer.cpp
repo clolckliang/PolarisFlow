@@ -268,6 +268,16 @@ int main() {
     require((overlayStyle & WS_EX_NOACTIVATE) != 0, "OSD overlay does not activate");
     require(GetForegroundWindow() != overlayWindow, "OSD overlay does not steal focus");
 
+    pfvr::IFrcControl *control = nullptr;
+    check(filter->QueryInterface(pfvr::frcControlId, reinterpret_cast<void **>(&control)),
+          "renderer control interface");
+    pfvr::FrcOsdStateV1 osdState{};
+    osdState.size = 0;
+    check(control->GetOsdState(&osdState), "renderer OSD state");
+    require(osdState.enabled == 1 && osdState.hotkey[0] != 0,
+            "renderer reports OSD enabled with a hotkey");
+    control->Release();
+
     memory->Release();
     first->Release();
     check(filter->Stop(), "stop the renderer filter");

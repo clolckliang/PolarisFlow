@@ -19,7 +19,7 @@
   - **Interpolation**：插帧开关、radius、Backend（CPU/GPU）与各项锁定；需要重连的 Backend 变更会弹确认框，确认后写入保存配置供下次启动，当前播放保持 A；
   - **Diagnostics**：分段/记录计数 + 本地导出 JSON/CSV（`%LOCALAPPDATA%\PolarisFlow\diag-page-*.{json,csv}`，导出前 QI `IFrcDiag`，不含路径/片名/媒体数据）；
   - **Enhance**：只读说明（M7 才有增强参数）；
-  - **OSD**：环境变量/热键说明；
+  - **OSD**：通过 `GetOsdState` 显示浮层是否启用/可见与热键；运行时仍由 `POLARISFLOW_OSD` / `POLARISFLOW_OSD_HOTKEY` 控制；
   - **Presets**：说明预设属于 CP-03，当前持久化已生效。
 
 - 从只读 `STATIC` 升级为容器窗口，包含：
@@ -43,6 +43,7 @@
 
 - `createPage` → `SetObjects` → `Activate`，找到 `PolarisFlowPage` 容器与控件；
 - 通过 `CB_SETCURSEL` + `WM_COMMAND(CBN_SELCHANGE)` 修改草稿，`Apply` 按钮后 `GetActive` 的 radius 等于目标值。
+- `GetOsdState`：transform 构建返回 disabled/F2；renderer 构建在 `POLARISFLOW_OSD=1` 时返回 enabled 与非空热键。
 
 全套 9/9。
 

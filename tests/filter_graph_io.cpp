@@ -1579,6 +1579,11 @@ void controlApi() {
     require(activeA.revision >= 1 && activeA.config.instanceId != 0, "active revision/id");
     require(activeA.config.instanceId != activeB.config.instanceId, "instances are isolated");
     require(activeA.source == pfvr::frcSourceEnvironment, "environment reported as source");
+    pfvr::FrcOsdStateV1 osdState{};
+    osdState.size = 0;
+    check(control->GetOsdState(&osdState), "osd state");
+    require(osdState.enabled == 0 && std::wcscmp(osdState.hotkey, L"F2") == 0,
+            "transform build reports OSD disabled");
 
     pfvr::FrcConfigV1 config{};
     config.size = sizeof(config);

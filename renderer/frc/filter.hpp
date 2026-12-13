@@ -265,6 +265,13 @@ struct FrcHealthV1 {
     wchar_t reason[96] = L"";
     std::uint32_t reserved[4] = {};
 };
+struct FrcOsdStateV1 {
+    std::uint32_t size = sizeof(FrcOsdStateV1);
+    std::uint32_t version = 1;
+    std::uint32_t enabled = 0;
+    std::uint32_t visible = 0;
+    wchar_t hotkey[16] = L"F2";
+};
 struct IFrcControl : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetCapabilities(FrcStageDescriptorV1 *stages,
                                                       std::uint32_t capacity,
@@ -284,6 +291,7 @@ struct IFrcControl : IUnknown {
     // pipeline; it is picked up on the next launch.
     virtual HRESULT STDMETHODCALLTYPE SaveForNextLaunch(const FrcConfigV1 *config,
                                                         FrcApplyV1 *result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetOsdState(FrcOsdStateV1 *out) = 0;
 };
 
 // Creates the frame interpolation filter. The caller owns the returned reference.

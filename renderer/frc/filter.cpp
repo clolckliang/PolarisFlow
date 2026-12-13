@@ -821,6 +821,7 @@ class Filter final : public IBaseFilter,
     HRESULT STDMETHODCALLTYPE GetHealth(pfvr::FrcHealthV1 *out) override;
     HRESULT STDMETHODCALLTYPE SaveForNextLaunch(const pfvr::FrcConfigV1 *config,
                                                 pfvr::FrcApplyV1 *result) override;
+    HRESULT STDMETHODCALLTYPE GetOsdState(pfvr::FrcOsdStateV1 *out) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -972,6 +973,7 @@ class Filter final : public IBaseFilter,
     int destHeight_ = 0;
     std::unique_ptr<pfvr::OsdThread> osd_;
     bool osdEnabled_ = false;
+    wchar_t osdHotkey_[16] = L"F2";
     std::atomic<std::int64_t> osdLastMs_{0};
     HWND osdOwner_ = nullptr;
     RECT osdDest_{};
@@ -2063,12 +2065,15 @@ void Page::refreshPanel() {
     }
     pfvr::FrcHealthV1 health{};
     health.size = 0;
+    pfvr::FrcOsdStateV1 osdState{};
+    osdState.size = 0;
     pfvr::IFrcControl *control = nullptr;
     if (owner_ &&
         SUCCEEDED(owner_->QueryInterface(pfvr::frcControlId,
                                          reinterpret_cast<void **>(&control))) &&
         control) {
         control->GetHealth(&health);
+        control->GetOsdState(&osdState);
         control->Release();
     }
     const wchar_t *sources[] = {L"default", L"saved", L"environment", L"control"};
@@ -2115,6 +2120,17 @@ void Page::refreshPanel() {
                    total, records);
         SetWindowTextW(diagSummary_, summary);
     }
+    wchar_t osdText[420]{};
+    swprintf_s(osdText,
+               L"OSD overlay: %ls    visible: %ls\r\n"
+               L"Hotkey: %ls\r\n\r\n"
+               L"Runtime control is environment-only:\r\n"
+               L"  POLARISFLOW_OSD=1 before launching the player\r\n"
+               L"  POLARISFLOW_OSD_HOTKEY=<virtual key> (default F2)\r\n"
+               L"The overlay never contains paths, titles or media data.",
+               osdState.enabled ? L"enabled" : L"disabled",
+               osdState.visible ? L"yes" : L"no", osdState.hotkey);
+    SetWindowTextW(osdNote_, osdText);
     wchar_t statusLine[512]{};
     swprintf_s(statusLine, L"%ls%ls%ls", draft_->status(),
                draft_->validation().reason[0] ? L"  |  " : L"",
@@ -2736,6 +2752,29 @@ HRESULT Filter::SaveForNextLaunch(const pfvr::FrcConfigV1 *config, pfvr::FrcAppl
     return S_OK;
 }
 
+HRESULT Filter::GetOsdState(pfvr::FrcOsdStateV1 *out) {
+    if (!out)
+        return E_POINTER;
+    if (out->size != 0 && out->size < sizeof(pfvr::FrcOsdStateV1))
+        return E_INVALIDARG;
+    pfvr::FrcOsdStateV1 state{};
+    state.size = sizeof(state);
+    state.version = 1;
+#ifdef PF_RENDERER_MODE
+    {
+        std::lock_guard<std::mutex> lock(controlLock_);
+        state.enabled = osdEnabled_ ? 1 : 0;
+        state.visible = (osdEnabled_ && osd_ && osd_->visible()) ? 1 : 0;
+        wcsncpy_s(state.hotkey, osdHotkey_, _TRUNCATE);
+    }
+#endif
+    const std::size_t bytes = out->size ? out->size : sizeof(state);
+    const std::size_t copy = std::min(bytes, sizeof(state));
+    std::memcpy(out, &state, copy);
+    out->size = static_cast<std::uint32_t>(copy);
+    return S_OK;
+}
+
 std::uint64_t Filter::diagNowMs() const {
     LARGE_INTEGER counter{}, frequency{};
     QueryPerformanceCounter(&counter);
@@ -3199,6 +3238,10 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
 #endif
 #ifdef PF_RENDERER_MODE
     if (const char *osd = std::getenv("POLARISFLOW_OSD"); osd && *osd && *osd != '0') {
+        wchar_t configured[16]{};
+        size_t needed = 0;
+        if (_wgetenv_s(&needed, configured, 16, L"POLARISFLOW_OSD_HOTKEY") == 0 && needed)
+            wcscpy_s(osdHotkey_, configured);
         osd_ = std::make_unique<pfvr::OsdThread>();
         osdEnabled_ = osd_->start(GetModuleHandleW(nullptr));
         if (osdEnabled_)

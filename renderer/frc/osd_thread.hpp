@@ -62,6 +62,10 @@ class OsdThread {
     }
 
     static HWND window() { return window_.load(); }
+    bool visible() const {
+        const HWND hwnd = window_.load();
+        return hwnd && IsWindowVisible(hwnd);
+    }
 
   private:
     struct Pending {
