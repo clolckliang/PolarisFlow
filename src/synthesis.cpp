@@ -129,6 +129,8 @@ Frame Pair::synthesize(double phase) const {
     std::vector<Cell> cells(cols * rows);
     const bool occluded = divOcclusionEnabled();
     const float ml = occlusionMl();
+    const int window = windowRadius();
+    const float reach = window ? windowReach(window) : 0.0f;
     const std::vector<float> occForward =
         occluded ? divergenceOcclusion(fields_.forward, cols, rows, grid_.stride, grid_.pel, ml)
                  : std::vector<float>{};
@@ -165,18 +167,16 @@ Frame Pair::synthesize(double phase) const {
                     cell.y += w * trust * mask * sign * dy;
                     cell.weight += w * trust * mask;
                 };
-                const int radius = windowRadius();
-                if (radius == 0) {
+                if (window == 0) {
                     visit(axis(i + time * gx, cols), axis(j + time * gy, rows), cols, add);
                 } else {
                     // Overlap window: spread each block's vote over a cosine
                     // kernel instead of the four nearest grid cells.
                     const float cx = i + time * gx, cy = j + time * gy;
-                    const int x0 = std::max(0, int(std::floor(cx)) - radius);
-                    const int x1 = std::min(cols - 1, int(std::floor(cx)) + radius + 1);
-                    const int y0 = std::max(0, int(std::floor(cy)) - radius);
-                    const int y1 = std::min(rows - 1, int(std::floor(cy)) + radius + 1);
-                    const float reach = windowReach(radius);
+                    const int x0 = std::max(0, int(std::floor(cx)) - window);
+                    const int x1 = std::min(cols - 1, int(std::floor(cx)) + window + 1);
+                    const int y0 = std::max(0, int(std::floor(cy)) - window);
+                    const int y1 = std::min(rows - 1, int(std::floor(cy)) + window + 1);
                     for (int cj = y0; cj <= y1; ++cj)
                         for (int ci = x0; ci <= x1; ++ci) {
                             const float ddx = float(ci) - cx, ddy = float(cj) - cy;

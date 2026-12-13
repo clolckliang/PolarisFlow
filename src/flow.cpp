@@ -111,7 +111,7 @@ bool Pair::estimateMulti(Search fine, int limit) {
         return false;
     Fields fineFields;
     std::vector<Fields> coarseFields;
-    if (!matcher_.estimateMulti(size_, a_, b_, fine, inputs, fineFields, coarseFields))
+    if (!matcher_.estimateMulti(size_, a_, b_, fine, inputs, limit, fineFields, coarseFields))
         return false;
     fields_ = std::move(fineFields);
     coarse_.clear();
@@ -160,10 +160,10 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
         if (hierarchical)
             mergeCoarse(limit);
     } else {
-        verify(s, fields_, fine);
+        // The backend already merged the coarse levels into the fine field;
+        // those vectors may exceed the fine search radius by design.
         for (auto &level : coarse_)
             verify(level.size, level.fields, level.grid);
-        mergeCoarse(limit);
     }
 }
 void Pair::verify(Size s, const Fields &fields, Search grid) {
@@ -239,4 +239,3 @@ Frame Pair::render(double t) const {
     return out;
 }
 } // namespace polaris
-

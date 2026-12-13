@@ -69,7 +69,7 @@ class Matcher {
         Search grid;
         int scale = 2;
     };
-    virtual bool estimateMulti(Size, View, View, Search, std::span<const CoarseInput>, Fields &,
+    virtual bool estimateMulti(Size, View, View, Search, std::span<const CoarseInput>, int, Fields &,
                                std::vector<Fields> &) {
         return false;
     }

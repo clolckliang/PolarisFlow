@@ -1,8 +1,10 @@
 #include "polaris/vulkan.hpp"
 #include "sad_spv.hpp"
 #include "warp_spv.hpp"
+#include "merge_spv.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <optional>
@@ -14,7 +16,39 @@ namespace {
     struct Params {
         std::int32_t width, height, radiusOrPhase, stride, pelOrCount;
         std::int32_t frameBase, fieldBase;
-};
+    };
+    struct MergeParams {
+        std::int32_t width, height, frameBase, fieldBase, fieldWords, coarseFieldBase,
+            coarseFieldWords, coarseCols, coarseRows, scale, limit, points, minAverage, block;
+    };
+    int mergePointsEnv() {
+        int value = 4;
+#ifdef _MSC_VER
+        char buffer[16]{};
+        size_t required = 0;
+        if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_MERGE_POINTS") == 0 &&
+            required)
+            value = std::atoi(buffer);
+#else
+        if (const char *env = std::getenv("POLARISFLOW_EXP_MERGE_POINTS"))
+            value = std::atoi(env);
+#endif
+        return value >= 4 ? 4 : 1;
+    }
+    int mergeMinAverageEnv() {
+        int value = 0;
+#ifdef _MSC_VER
+        char buffer[16]{};
+        size_t required = 0;
+        if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_MERGE_MIN") == 0 &&
+            required)
+            value = std::atoi(buffer);
+#else
+        if (const char *env = std::getenv("POLARISFLOW_EXP_MERGE_MIN"))
+            value = std::atoi(env);
+#endif
+        return std::max(0, value);
+    }
 
 class VulkanMatcher final : public Matcher {
     vk::UniqueInstance instance;
@@ -23,7 +57,7 @@ class VulkanMatcher final : public Matcher {
     vk::UniqueDevice device;
     vk::UniqueDescriptorSetLayout set_layout;
     vk::UniquePipelineLayout layout;
-    vk::UniquePipeline search, synthesis;
+    vk::UniquePipeline search, synthesis, merge;
     vk::UniqueCommandPool commands;
 
     // Compute runs on device-local memory. Uploads and readbacks use separate host
@@ -273,7 +307,7 @@ class VulkanMatcher final : public Matcher {
         auto stage = vk::ShaderStageFlagBits::eCompute;
         vk::DescriptorSetLayoutBinding binding(0, type, 1, stage);
         set_layout = device->createDescriptorSetLayoutUnique({{}, 1, &binding});
-        vk::PushConstantRange range(stage, 0, sizeof(Params));
+        vk::PushConstantRange range(stage, 0, 128);
         layout = device->createPipelineLayoutUnique({{}, 1, &*set_layout, 1, &range});
         auto create = [&](const auto &code) {
             auto module = device->createShaderModuleUnique({{}, sizeof(code), code});
@@ -285,6 +319,7 @@ class VulkanMatcher final : public Matcher {
         };
         search = create(sad_spv);
         synthesis = create(warp_spv);
+        merge = create(merge_spv);
         commands = device->createCommandPoolUnique(
             {vk::CommandPoolCreateFlagBits::eResetCommandBuffer, family});
         auto bufs =
@@ -299,7 +334,7 @@ class VulkanMatcher final : public Matcher {
         }
     }
     bool estimateMulti(Size s, View a, View b, Search fine,
-                       std::span<const Matcher::CoarseInput> coarse, Fields &fineFields,
+                       std::span<const Matcher::CoarseInput> coarse, int limit, Fields &fineFields,
                        std::vector<Fields> &coarseFields) override {
         validate(s, a, b, fine);
         struct Level {
@@ -309,15 +344,16 @@ class VulkanMatcher final : public Matcher {
             std::size_t fieldBytes;
             vk::DeviceSize frameOffset;
             std::size_t readbackOffset;
+            int scale = 0;
         };
         std::vector<Level> levels;
-        auto addLevel = [&](Size size, Search grid) {
+        auto addLevel = [&](Size size, Search grid, int scale) {
             levels.push_back({size, grid, vk::DeviceSize(pitch(size)),
-                              std::size_t(grid.count(size)) * sizeof(Motion), 0, 0});
+                              std::size_t(grid.count(size)) * sizeof(Motion), 0, 0, scale});
         };
-        addLevel(s, fine);
+        addLevel(s, fine, 0);
         for (const auto &input : coarse)
-            addLevel(input.size, input.grid);
+            addLevel(input.size, input.grid, input.scale);
 
         vk::DeviceSize frameBytes = 0, uploadBytes = 0;
         std::size_t readbackBytes = 0;
@@ -366,15 +402,47 @@ class VulkanMatcher final : public Matcher {
             cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader, {}, 1, &shader, 0, nullptr, 0,
                                 nullptr);
         }
-        vk::MemoryBarrier readBarrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferRead);
-        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, {}, 1, &readBarrier, 0, nullptr, 0, nullptr);
-        std::vector<vk::BufferCopy> copies;
-        copies.reserve(levels.size());
-        for (const auto &level : levels)
-            copies.emplace_back(level.frameOffset + 2 * level.stride,
-                                vk::DeviceSize(level.readbackOffset),
-                                vk::DeviceSize(2 * level.fieldBytes));
-        cmd.copyBuffer(*storage->frame, *storage->readback, uint32_t(copies.size()), copies.data());
+        // Merge each coarse level into the fine field on the GPU, in the same
+        // order as the CPU path (scale 2 before scale 4).
+        Search coarseGrid{4, 4, 2};
+        const int fineBlocks = (s.width + 7) / 8 * ((s.height + 7) / 8);
+        const unsigned mergeGroups = unsigned((fineBlocks + 63) / 64);
+        for (std::size_t i = 1; i < levels.size(); ++i) {
+            const auto &level = levels[i];
+            MergeParams mp{};
+            mp.width = s.width;
+            mp.height = s.height;
+            mp.frameBase = int(levels[0].frameOffset / 4);
+            mp.fieldBase = int((levels[0].frameOffset + 2 * levels[0].stride) / 4);
+            mp.fieldWords = int(levels[0].fieldBytes / 4);
+            mp.coarseFieldBase = int((level.frameOffset + 2 * level.stride) / 4);
+            mp.coarseFieldWords = int(level.fieldBytes / 4);
+            mp.coarseCols = coarseGrid.columns(level.size);
+            mp.coarseRows = coarseGrid.rows(level.size);
+            mp.scale = level.scale;
+            mp.limit = limit;
+            mp.points = mergePointsEnv();
+            mp.minAverage = mergeMinAverageEnv();
+            mp.block = 8;
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *merge);
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, 1,
+                                   &storage->set, 0, nullptr);
+            cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(mp), &mp);
+            cmd.dispatch(mergeGroups, 1, 2);
+            vk::MemoryBarrier shader(vk::AccessFlagBits::eShaderWrite,
+                                     vk::AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eComputeShader, {}, 1, &shader, 0,
+                                nullptr, 0, nullptr);
+        }
+        vk::MemoryBarrier readBarrier(vk::AccessFlagBits::eShaderWrite,
+                                      vk::AccessFlagBits::eTransferRead);
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                            vk::PipelineStageFlagBits::eTransfer, {}, 1, &readBarrier, 0, nullptr,
+                            0, nullptr);
+        vk::BufferCopy fineCopy(levels[0].frameOffset + 2 * levels[0].stride, 0,
+                                vk::DeviceSize(2 * levels[0].fieldBytes));
+        cmd.copyBuffer(*storage->frame, *storage->readback, 1, &fineCopy);
         vk::MemoryBarrier download(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead);
         cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &download, 0, nullptr, 0, nullptr);
         cmd.end();
@@ -398,8 +466,6 @@ class VulkanMatcher final : public Matcher {
         };
         fineFields = load(0);
         coarseFields.clear();
-        for (std::size_t i = 1; i < levels.size(); ++i)
-            coarseFields.push_back(load(i));
         residentFirst = a.data();
         residentSecond = b.data();
         residentWidth = s.width;
@@ -439,7 +505,3 @@ std::unique_ptr<Matcher> make_vulkan() {
     return std::make_unique<VulkanMatcher>();
 }
 } // namespace polaris
-
-
-
-

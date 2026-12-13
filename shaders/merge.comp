@@ -1,0 +1,80 @@
+#version 450
+// GPU port of merge() in pyramid.cpp: verify nearby coarse hypotheses against
+// the fine frames and replace a fine vector only on a strictly lower SAD.
+layout(local_size_x=64) in;
+layout(set=0, binding=0, std430) buffer Storage { uint data[]; };
+layout(push_constant) uniform Params {
+    int width, height;       // fine luma dimensions
+    int frameBase;           // fine frames, in uint words
+    int fieldBase;           // fine field, forward direction
+    int fieldWords;          // words per direction
+    int coarseFieldBase;
+    int coarseFieldWords;
+    int coarseCols, coarseRows;
+    int scale, limit, points, minAverage, block;
+} params;
+int words() { return (params.width*params.height*3/2+3)/4; }
+int pix(int base, int pos) {
+    return int((data[base+(pos>>2)] >> (8*(pos&3))) & 255u);
+}
+void main() {
+    const int lane = int(gl_LocalInvocationIndex);
+    const int direction = int(gl_WorkGroupID.z);
+    const int cols = (params.width + params.block - 1) / params.block;
+    const int rows = (params.height + params.block - 1) / params.block;
+    const int index = int(gl_WorkGroupID.x) * 64 + lane;
+    if (index >= cols * rows)
+        return;
+    const int bx = index % cols, by = index / cols;
+    const int x = bx * params.block, y = by * params.block;
+    const int srcBase = params.frameBase + direction * words();
+    const int dstBase = params.frameBase + (1 - direction) * words();
+    const int field = params.fieldBase + direction * params.fieldWords;
+    const int coarseField = params.coarseFieldBase + direction * params.coarseFieldWords;
+    int bestSad = int(data[field+3*index+2]);
+    if (bestSad == 0)
+        return;
+    const int w = min(params.block, params.width - x);
+    const int h = min(params.block, params.height - y);
+    if (bestSad <= params.minAverage * w * h)
+        return;
+    int gx = (x + params.block / 2) / (4 * params.scale) - 1;
+    int gy = (y + params.block / 2) / (4 * params.scale) - 1;
+    if (params.points < 4) {
+        gx += 1;
+        gy += 1;
+    }
+    const int gxEnd = params.points < 4 ? gx : gx + 1;
+    const int gyEnd = params.points < 4 ? gy : gy + 1;
+    int bestX = int(data[field+3*index]);
+    int bestY = int(data[field+3*index+1]);
+    for (int j = max(0, gy); j <= min(gyEnd, params.coarseRows - 1); ++j)
+        for (int i = max(0, gx); i <= min(gxEnd, params.coarseCols - 1); ++i) {
+            const int cell = j * params.coarseCols + i;
+            const int cx = int(data[coarseField+3*cell]);
+            const int cy = int(data[coarseField+3*cell+1]);
+            const int dx = cx * params.scale / 2;
+            const int dy = cy * params.scale / 2;
+            if (abs(dx) > params.limit || abs(dy) > params.limit || x + dx < 0 ||
+                x + dx + w > params.width || y + dy < 0 ||
+                y + dy + h > params.height ||
+                (abs(dx) <= 4 && abs(dy) <= 4))
+                continue;
+            int sad = 0;
+            for (int v = 0; v < h && sad < bestSad; ++v) {
+                const int pos = (y + v) * params.width + x;
+                const int target = pos + dy * params.width + dx;
+                for (int u = 0; u < w; ++u)
+                    sad += abs(pix(srcBase, pos + u) - pix(dstBase, target + u));
+            }
+            if (sad < bestSad) {
+                bestSad = sad;
+                // The field keeps fine-grid half-pel units.
+                bestX = dx * 2;
+                bestY = dy * 2;
+            }
+        }
+    data[field+3*index] = uint(bestX);
+    data[field+3*index+1] = uint(bestY);
+    data[field+3*index+2] = uint(bestSad);
+}

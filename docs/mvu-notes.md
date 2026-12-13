@@ -246,3 +246,22 @@ merge 门限几乎不影响质量（粗层贡献本来就集中在高残差块�
 正确性：`--vulkan` 与 CPU 路径逐字节一致（仅 1/2 层、limit16、radius4：BBB 35.059 / bikes 27.112，与 §7.3 相同）。
 
 1080p 计时（组件埋点）：reduce 约 2 ms，Vulkan 提交 13–33 ms（首次含 workspace 分配），但 **CPU merge 约 280 ms**，`pair` p50 仍 315 ms。每层提交/fence 的开销已经消除，剩下的瓶颈是 merge 的逐块候选 SAD。下一步：把 merge 也写成 compute shader，接在同一 command buffer 里，只回读最终细层字段。
+
+### 7.9 GPU merge 与合成环境变量修复
+
+`shaders/merge.comp` 逐行复刻 CPU `merge()`：同样的 4 点/1 点候选、`limit`/边界/`|dx|≤4 && |dy|≤4` 跳过、严格更小才替换、`minAverage` 门限；每个粗层在搜索之后于**同一条 command buffer** 内 dispatch，最后只回读细层字段。CPU/Vulkan `--vulkan` parity 逐字节通过（R4、1/2 层、limit16：BBB 35.059 / bikes 27.112，与 §7.3 相同）。
+
+1080p Vulkan（`POLARISFLOW_EXP_HIER=1`、limit16、仅 1/2 层）：
+
+| 阶段 | p50 / p95 |
+| --- | ---: |
+| pair（cut + 多尺度估计 + GPU merge） | 19.6 / 24.9 ms |
+| synthesis（project + warp） | 7.9 / 8.8 ms |
+| interval 总耗时 | 36.0 / 40.1–41.7 ms |
+| 超 41.67 ms | 2–3 / 48 |
+
+绝对预算基本压线，但离 20% 余量目标（p95 ≤ 33.3 ms）还差约 7 ms。
+
+同时修掉一个真实 bug：`windowRadius()`/`windowReach()` 原本在合成的**每个块**里调用 `getenv_s`，1080p 下单次 project 要 140 ms；提升到每次 synthesize 读一次后降到约 3 ms。此前带合成窗的 1080p 计时可能因此偏高，后续复测窗口收益时需要重新取基线。
+
+下一步候选：cut 检测约 2.6 ms、merge 候选数（points=1）、project 缓存/并行，或只对高残差区域启用层级。
