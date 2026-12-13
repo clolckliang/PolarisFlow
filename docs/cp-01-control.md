@@ -17,9 +17,9 @@
 | --- | --- |
 | `GetCapabilities` | 返回唯一已注册阶段；`paramCount=4`；后端来自实际构建 |
 | `GetActive` | 返回修订号、来源和当前配置；每个滤镜实例有独立 `instanceId` |
-| `Validate` | 越界（radius 不在 1..8、enabled/gpu/mode 非 0/1）、实例不匹配、`expectedRevision` 过期均返回 `ok=0` 与原因；修改会返回 `requiresReconnect=1` |
+| `Validate` | 越界（radius 不在 1..8、enabled/gpu/mode 非 0/1）、实例不匹配、`expectedRevision` 过期均返回 `ok=0` 与原因；GPU/模式变更返回 `requiresReconnect=1`，`enabled/radius` 可热应用 |
 | `BeginPreview` | 校验通过后分配自增 `previewId`，保存 B 副本；修订号在 Apply 时再次校验 |
-| `Apply` | 预览不存在、过期或需要重连 → `ok=0`，**A 不变**；配置与 A 相同 → 成功并 `revision+1` |
+| `Apply` | 预览不存在、过期或需要重连 → `ok=0`，**A 不变**；`enabled/radius` 在 `pipelineLock_` 内重建 pipeline（等价帧对边界）成功后 `revision+1`；重建失败保留 A 并写原因；配置与 A 相同 → 直接 `revision+1` |
 | `Cancel` | 删除预览，缺失也返回 `S_OK`（幂等） |
 
 环境变量（`POLARISFLOW_FRC`、`POLARISFLOW_FRC_GPU`）作为显式覆盖，`GetActive.source` 标为 `environment`。
@@ -32,7 +32,9 @@
 - 双实例 `instanceId` 不同；
 - 越界 radius、过期 revision 拒绝并带原因；
 - 相同配置预览→应用→`revision+1`；重复 Cancel 幂等；
-- 修改 radius 返回 `requiresReconnect` 且 Apply 失败、A 的 revision/radius 不变；
+- radius 热应用成功（revision+1），随后 push 一帧确认播放继续；
+- 插帧开关 toggle 热应用成功、播放继续、`GetActive.enabled` 更新；
+- GPU 变更仍返回 `requiresReconnect`、Apply 失败且 A 的 revision/gpu 不变；
 - 打开慢预览 → 另一个预览先应用 → 慢预览 Apply 报 stale 并保留 A；
 - 环境来源标记。
 
@@ -40,10 +42,10 @@
 
 ## 尚未完成（后续轮次）
 
-1. **热应用**：`enabled/radius/mode` 在帧对边界重建 pipeline；当前修改一律返回 `requiresReconnect`，不做静默重建。
-2. **设备丢失/重建**：后端失联时回退透传并把原因写入配置状态。
-3. **持久化**：`frcSourceSaved` 尚未接入注册表/文件；目前只用环境与默认值。
-4. **CP-02 面板**：草稿 B/实际生效值/回退原因的 UI 展示。
+1. **设备丢失/重建**：后端失联时回退透传并把原因写入配置状态。
+2. **持久化**：`frcSourceSaved` 尚未接入注册表/文件；目前只用环境与默认值。
+3. **CP-02 面板**：草稿 B/实际生效值/回退原因的 UI 展示。
+4. **热应用回滚测试**：当前只在 pipeline 构造失败时回滚；缺少可控失败注入用例。
 
 ## 设计约束
 

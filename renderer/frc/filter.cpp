@@ -93,7 +93,7 @@ class Trace {
     std::atomic<unsigned> dropped_{0};
     std::atomic<unsigned> instances_{0};
     TraceEvent events_[capacity];
-    bool enabled_ = false;
+    std::atomic<bool> enabled_{false};
 
   public:
     Trace() {
@@ -963,6 +963,7 @@ class Filter final : public IBaseFilter,
     static inline std::atomic<std::uint64_t> instanceCounter_{1};
     void validateConfigLocked(const pfvr::FrcConfigV1 &config,
                               pfvr::FrcValidationV1 &result);
+    bool rebuildPipelineLocked(const pfvr::FrcConfigV1 &config);
     std::uint64_t milestone_ = 120;
 };
 
@@ -1976,9 +1977,14 @@ void Filter::validateConfigLocked(const pfvr::FrcConfigV1 &config,
     const bool same = config.enabled == controlActive_.enabled &&
                       config.radius == controlActive_.radius &&
                       config.mode == controlActive_.mode && config.gpu == controlActive_.gpu;
-    if (!same) {
+    if (config.gpu != controlActive_.gpu) {
         result.requiresReconnect = 1;
-        wcscpy_s(result.reason, L"hot apply requires frame-boundary rebuild");
+        wcscpy_s(result.reason, L"GPU backend change requires reconnect");
+    } else if (config.mode != controlActive_.mode) {
+        result.requiresReconnect = 1;
+        wcscpy_s(result.reason, L"pyramid mode requires reconnect");
+    } else if (!same) {
+        wcscpy_s(result.reason, L"hot apply at frame boundary");
     }
 }
 
@@ -2038,6 +2044,29 @@ HRESULT Filter::GetCapabilities(pfvr::FrcStageDescriptorV1 *stages, std::uint32_
     if (total)
         *total = 1;
     return S_OK;
+}
+
+bool Filter::rebuildPipelineLocked(const pfvr::FrcConfigV1 &config) {
+    if (!format_.valid)
+        return false;
+    try {
+        if (config.enabled) {
+            auto next = std::make_unique<frc::Pipeline>(
+                format_.size, source_, target_, Mode::Balanced,
+                static_cast<int>(config.radius), *matcher_);
+            pipeline_ = std::move(next);
+            enabled_ = true;
+            radius_ = static_cast<int>(config.radius);
+            passthroughSegment_ = false;
+        } else {
+            enabled_ = false;
+            pipeline_.reset();
+        }
+        pending_.clear();
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
 }
 
 HRESULT Filter::GetActive(pfvr::FrcActiveV1 *out) {
@@ -2121,6 +2150,18 @@ HRESULT Filter::Apply(std::uint32_t previewId, pfvr::FrcApplyV1 *result) {
         result->requiresReconnect = 1;
         wcsncpy_s(result->reason, check.reason, _TRUNCATE);
         return S_OK;
+    }
+    const bool same = found->second.enabled == controlActive_.enabled &&
+                      found->second.radius == controlActive_.radius &&
+                      found->second.mode == controlActive_.mode &&
+                      found->second.gpu == controlActive_.gpu;
+    if (!same) {
+        std::lock_guard<std::mutex> pipelineLock(pipelineLock_);
+        if (!rebuildPipelineLocked(found->second)) {
+            wcscpy_s(result->reason, L"pipeline rebuild failed; keeping active config");
+            result->revision = controlRevision_;
+            return S_OK;
+        }
     }
     controlActive_ = found->second;
     controlActive_.expectedRevision = controlRevision_ + 1;

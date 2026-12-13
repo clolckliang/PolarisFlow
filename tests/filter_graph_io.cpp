@@ -1610,22 +1610,54 @@ void controlApi() {
     config.radius = activeA.config.radius == 8 ? 7 : activeA.config.radius + 1;
     config.expectedRevision = applied.revision;
     check(control->BeginPreview(&config, &validation, &preview), "begin changed preview");
-    require(validation.ok == 1 && validation.requiresReconnect == 1,
-            "changed config needs a rebuild");
+    require(validation.ok == 1 && validation.requiresReconnect == 0,
+            "radius change can be hot-applied");
     check(control->Apply(preview, &applied), "apply changed preview");
-    require(applied.ok == 0 && applied.requiresReconnect == 1,
-            "changed config is not hot-applied");
+    require(applied.ok == 1 && applied.revision == activeA.revision + 2,
+            "radius change applies at the frame boundary");
+    check(first.push(64, 2000000), "frames continue after hot apply");
     pfvr::FrcActiveV1 after{};
     after.size = 0;
-    check(control->GetActive(&after), "read active after failure");
-    require(after.revision == activeA.revision + 1 &&
-                after.config.radius == activeA.config.radius,
-            "failed apply keeps A");
+    check(control->GetActive(&after), "read active after hot apply");
+    require(after.config.radius == config.radius, "new radius is active");
+
+    // GPU backend changes still require a reconnect and must not change A.
+    config.gpu = activeA.config.gpu == 0 ? 1 : 0;
+    config.expectedRevision = after.revision;
+    check(control->BeginPreview(&config, &validation, &preview), "begin GPU preview");
+    require(validation.ok == 1 && validation.requiresReconnect == 1,
+            "GPU change needs a reconnect");
+    check(control->Apply(preview, &applied), "apply GPU preview");
+    require(applied.ok == 0 && applied.requiresReconnect == 1,
+            "GPU change is not hot-applied");
+    pfvr::FrcActiveV1 unchanged{};
+    unchanged.size = 0;
+    check(control->GetActive(&unchanged), "read active after GPU refusal");
+    require(unchanged.revision == after.revision && unchanged.config.gpu == activeA.config.gpu,
+            "GPU refusal keeps A");
+
+    // Toggling interpolation off is also a hot apply and playback continues.
+    pfvr::FrcConfigV1 toggle = after.config;
+    toggle.size = sizeof(toggle);
+    toggle.instanceId = activeA.config.instanceId;
+    toggle.expectedRevision = unchanged.revision;
+    toggle.enabled = after.config.enabled ? 0 : 1;
+    check(control->BeginPreview(&toggle, &validation, &preview), "begin enable preview");
+    require(validation.ok == 1 && validation.requiresReconnect == 0,
+            "enabled toggle can be hot-applied");
+    check(control->Apply(preview, &applied), "apply enable preview");
+    require(applied.ok == 1, "enabled toggle applies");
+    check(first.push(64, 2500000), "frames continue after enable toggle");
+    pfvr::FrcActiveV1 toggled{};
+    toggled.size = 0;
+    check(control->GetActive(&toggled), "read active after enable toggle");
+    require(toggled.config.enabled == toggle.enabled, "enabled value is active");
 
     // Stale apply: open a preview, bump the revision with another preview, then
     // apply the old one.
-    config.radius = activeA.config.radius;
-    config.expectedRevision = after.revision;
+    config.radius = after.config.radius;
+    config.gpu = after.config.gpu;
+    config.expectedRevision = toggled.revision;
     std::uint32_t slowPreview = 0;
     check(control->BeginPreview(&config, &validation, &slowPreview), "slow preview");
     std::uint32_t fastPreview = 0;
