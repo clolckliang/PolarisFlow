@@ -134,6 +134,30 @@ class PageDraft {
         wcscpy_s(status_, L"cancelled");
     }
 
+    // For a change that needs a reconnect: persist it without touching the
+    // active pipeline. Returns true when the saved config was written.
+    bool SaveDeferred() {
+        if (!Validate())
+            return false;
+        if (!validation_.requiresReconnect) {
+            wcscpy_s(status_, L"change can be applied without a restart");
+            return false;
+        }
+        FrcConfigV1 config = draft_;
+        config.size = sizeof(config);
+        config.instanceId = active_.config.instanceId;
+        config.expectedRevision = active_.revision;
+        result_ = {};
+        result_.size = sizeof(result_);
+        if (FAILED(control_->SaveForNextLaunch(&config, &result_)) || !result_.ok) {
+            wcsncpy_s(status_, result_.reason[0] ? result_.reason : L"deferred save failed",
+                      _TRUNCATE);
+            return false;
+        }
+        wcscpy_s(status_, L"saved for next launch");
+        return true;
+    }
+
     void Defaults() {
         draft_.enabled = 0; // default is passthrough
         draft_.mode = 0;

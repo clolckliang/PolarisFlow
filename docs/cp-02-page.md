@@ -10,12 +10,13 @@
 - `Validate()`：带当前 `instanceId/expectedRevision` 调用 `IFrcControl::Validate`，保存 `ok/requiresReconnect/reason`；
 - `Apply()`：校验→拒绝重连项→`BeginPreview`→`Apply`→重新读取 A；失败保留 A 并展示原因；
 - `Cancel()`：B 回到 A；`Defaults()`：透传、radius 4、CPU。
+- `SaveDeferred()`：仅用于 `requiresReconnect` 的变更，调用 `IFrcControl::SaveForNextLaunch` 持久化，不改变运行中的 A。
 
 ### 属性页窗口
 
 - 分页：Overview / Interpolation / Diagnostics / Enhance / OSD / Presets（按钮行切换；当前页按钮禁用）；
   - **Overview**：运行概览；
-  - **Interpolation**：插帧开关、radius、锁定；
+  - **Interpolation**：插帧开关、radius、Backend（CPU/GPU）与各项锁定；需要重连的 Backend 变更会弹确认框，确认后写入保存配置供下次启动，当前播放保持 A；
   - **Diagnostics**：分段/记录计数 + 本地导出 JSON/CSV（`%LOCALAPPDATA%\PolarisFlow\diag-page-*.{json,csv}`，导出前 QI `IFrcDiag`，不含路径/片名/媒体数据）；
   - **Enhance**：只读说明（M7 才有增强参数）；
   - **OSD**：环境变量/热键说明；
@@ -34,6 +35,8 @@
 
 - 加载 A、修改 radius → dirty → Validate（不需要重连）→ Apply 成功、A/resolution 更新；
 - 修改 GPU → `requiresReconnect=1`、Apply 拒绝且 A 不变；
+- 锁定 Backend/Mode 后写入被拒；
+- 延迟保存：GPU 变更 `SaveDeferred` 成功、运行中 A 的 gpu 不变；新实例加载保存文件后 gpu 为新值、source=`saved`；
 - Cancel 恢复 A；锁定 radius 后写入被拒；Defaults 为透传/radius 4。
 
 `pageWindow`：
@@ -45,7 +48,6 @@
 
 ## 尚未完成
 
-1. GPU 后端下拉与“需要重连”确认流程尚未做成可选项；
-2. 增强页参数（等 M7）、OSD 页开关（OSD 仍由环境变量控制）、预设导入导出（CP-03）；
-3. mode/gpu 的单项锁定；
-4. 截图/视觉验收（当前桌面抓屏仍挂起）。
+1. 增强页参数（等 M7）、OSD 页开关（OSD 仍由环境变量控制）、预设导入导出（CP-03）；
+2. 确认框的自动化测试（当前 UI 测试只覆盖热应用路径）；
+3. 截图/视觉验收（当前桌面抓屏仍挂起）。

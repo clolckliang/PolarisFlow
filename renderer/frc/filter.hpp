@@ -280,6 +280,10 @@ struct IFrcControl : IUnknown {
                                             FrcApplyV1 *result) = 0;
     virtual HRESULT STDMETHODCALLTYPE Cancel(std::uint32_t previewId) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetHealth(FrcHealthV1 *out) = 0;
+    // Persist a config that needs a reconnect without touching the active
+    // pipeline; it is picked up on the next launch.
+    virtual HRESULT STDMETHODCALLTYPE SaveForNextLaunch(const FrcConfigV1 *config,
+                                                        FrcApplyV1 *result) = 0;
 };
 
 // Creates the frame interpolation filter. The caller owns the returned reference.

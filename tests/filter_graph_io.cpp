@@ -1847,6 +1847,40 @@ void pageDraftController() {
     require(draft.draft().radius == lockedRadius, "locked radius keeps its value");
     draft.setLock(pfvr::PageDraft::lockRadius, false);
 
+    draft.setLock(pfvr::PageDraft::lockGpu, true);
+    require(!draft.setGpu(activeGpu == 0), "locked gpu rejects edits");
+    draft.setLock(pfvr::PageDraft::lockGpu, false);
+    draft.setLock(pfvr::PageDraft::lockMode, true);
+    require(!draft.setMode(1), "locked mode rejects edits");
+    draft.setLock(pfvr::PageDraft::lockMode, false);
+
+    // A reconnect-required change can be saved for the next launch while A
+    // keeps running unchanged.
+    _putenv_s("POLARISFLOW_CONFIG_PATH", "pf-page-test.bin");
+    DeleteFileW(L"pf-page-test.bin");
+    const std::uint32_t deferredGpu = draft.active().config.gpu ^ 1;
+    require(draft.setGpu(deferredGpu != 0), "gpu draft for deferred save");
+    require(draft.SaveDeferred(), "reconnect change is saved for the next launch");
+    require(draft.active().config.gpu == activeGpu, "deferred save keeps the running config");
+    _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_FRC_GPU", "");
+    Harness reader;
+    pfvr::IFrcControl *readerControl = nullptr;
+    check(reader.filter->QueryInterface(pfvr::frcControlId,
+                                        reinterpret_cast<void **>(&readerControl)),
+          "deferred reader control");
+    pfvr::FrcActiveV1 loaded{};
+    loaded.size = 0;
+    check(readerControl->GetActive(&loaded), "deferred saved active");
+    require(loaded.source == pfvr::frcSourceSaved && loaded.config.gpu == deferredGpu,
+            "next launch picks up the deferred gpu");
+    readerControl->Release();
+    check(reader.filter->Stop(), "stop deferred reader");
+    _putenv_s("POLARISFLOW_CONFIG_PATH", "");
+    DeleteFileW(L"pf-page-test.bin");
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+
     draft.Defaults();
     require(draft.draft().enabled == 0 && draft.draft().radius == 4,
             "defaults are passthrough with radius 4");

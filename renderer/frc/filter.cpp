@@ -819,6 +819,8 @@ class Filter final : public IBaseFilter,
                                     pfvr::FrcApplyV1 *result) override;
     HRESULT STDMETHODCALLTYPE Cancel(std::uint32_t previewId) override;
     HRESULT STDMETHODCALLTYPE GetHealth(pfvr::FrcHealthV1 *out) override;
+    HRESULT STDMETHODCALLTYPE SaveForNextLaunch(const pfvr::FrcConfigV1 *config,
+                                                pfvr::FrcApplyV1 *result) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -1698,6 +1700,9 @@ class Page final : public IPropertyPage {
     HWND radiusBox_ = nullptr;
     HWND lockEnabled_ = nullptr;
     HWND lockRadius_ = nullptr;
+    HWND gpuLabel_ = nullptr;
+    HWND gpuBox_ = nullptr;
+    HWND lockGpu_ = nullptr;
     HWND statusText_ = nullptr;
     HWND tabButtons_[6]{};
     int activeTab_ = 0;
@@ -1837,6 +1842,16 @@ class Page final : public IPropertyPage {
         lockEnabled_ = CreateWindowExW(
             0, L"BUTTON", L"Lock interpolation", base | BS_AUTOCHECKBOX, 8, 80, 150, 22, window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(1003)), nullptr, nullptr);
+        gpuLabel_ = CreateWindowExW(0, L"STATIC", L"Backend:", base, 8, 112, 70, 20, window_,
+                                    nullptr, nullptr, nullptr);
+        gpuBox_ = CreateWindowExW(
+            0, L"COMBOBOX", L"", base | CBS_DROPDOWNLIST, 80, 108, 80, 100, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1005)), nullptr, nullptr);
+        SendMessageW(gpuBox_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"CPU"));
+        SendMessageW(gpuBox_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"GPU"));
+        lockGpu_ = CreateWindowExW(
+            0, L"BUTTON", L"Lock backend", base | BS_AUTOCHECKBOX, 176, 108, 120, 22, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1006)), nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Apply", base | BS_PUSHBUTTON, 8, 214, 80, 26, window_,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(2001)), nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Cancel", base | BS_PUSHBUTTON, 96, 214, 80, 26, window_,
@@ -1876,7 +1891,7 @@ class Page final : public IPropertyPage {
             base | SS_LEFT | SS_NOPREFIX, 8, 42, width - 16, 146, window_, nullptr, nullptr,
             nullptr);
         for (HWND controlWindow : {overview_, enabledBox_, radiusLabel_, radiusBox_, lockEnabled_,
-                                   lockRadius_,
+                                   lockRadius_, gpuLabel_, gpuBox_, lockGpu_,
                                    statusText_, diagSummary_, enhanceNote_, osdNote_,
                                    presetNote_})
             SendMessageW(controlWindow, WM_SETFONT,
@@ -1973,6 +1988,19 @@ LRESULT CALLBACK Page::panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
             self->refreshPanel();
             return 0;
         }
+        if (id == 1005 && self->draft_ && HIWORD(wparam) == CBN_SELCHANGE) {
+            const int index = static_cast<int>(SendMessageW(self->gpuBox_, CB_GETCURSEL, 0, 0));
+            if (index >= 0)
+                self->draft_->setGpu(index == 1);
+            self->refreshPanel();
+            return 0;
+        }
+        if (id == 1006 && self->draft_) {
+            self->draft_->setLock(pfvr::PageDraft::lockGpu,
+                                  SendMessageW(self->lockGpu_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            self->refreshPanel();
+            return 0;
+        }
         if (id == 2001) {
             self->applyDraft();
             return 0;
@@ -2006,12 +2034,16 @@ void Page::syncControls() {
     SendMessageW(enabledBox_, BM_SETCHECK,
                  draft_->draft().enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(radiusBox_, CB_SETCURSEL, draft_->draft().radius - 1, 0);
+    SendMessageW(gpuBox_, CB_SETCURSEL, draft_->draft().gpu ? 1 : 0, 0);
     SendMessageW(lockEnabled_, BM_SETCHECK,
                  draft_->locked(pfvr::PageDraft::lockEnabled) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(lockRadius_, BM_SETCHECK,
                  draft_->locked(pfvr::PageDraft::lockRadius) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(lockGpu_, BM_SETCHECK,
+                 draft_->locked(pfvr::PageDraft::lockGpu) ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(enabledBox_, !draft_->locked(pfvr::PageDraft::lockEnabled));
     EnableWindow(radiusBox_, !draft_->locked(pfvr::PageDraft::lockRadius));
+    EnableWindow(gpuBox_, !draft_->locked(pfvr::PageDraft::lockGpu));
 }
 
 void Page::refreshPanel() {
@@ -2093,6 +2125,17 @@ void Page::refreshPanel() {
 void Page::applyDraft() {
     if (!draft_)
         return;
+    if (draft_->Validate() && draft_->validation().requiresReconnect) {
+        const int answer = MessageBoxW(
+            window_,
+            L"This change needs the player to restart.\r\n"
+            L"Save it for the next launch? The current playback keeps config A.",
+            L"PolarisFlow", MB_YESNO | MB_ICONQUESTION);
+        if (answer == IDYES)
+            draft_->SaveDeferred();
+        refreshPanel();
+        return;
+    }
     draft_->Apply();
     refreshPanel();
 }
@@ -2108,7 +2151,8 @@ void Page::showTab(int index) {
     };
     show(overview_, activeTab_ == 0);
     const bool interpolation = activeTab_ == 1;
-    for (HWND control : {enabledBox_, radiusLabel_, radiusBox_, lockEnabled_, lockRadius_})
+    for (HWND control : {enabledBox_, radiusLabel_, radiusBox_, lockEnabled_, lockRadius_,
+                         gpuLabel_, gpuBox_, lockGpu_})
         show(control, interpolation);
     show(diagSummary_, activeTab_ == 2);
     show(diagJson_, activeTab_ == 2);
@@ -2650,6 +2694,45 @@ HRESULT Filter::GetHealth(pfvr::FrcHealthV1 *out) {
     const std::size_t copy = std::min(bytes, sizeof(health));
     std::memcpy(out, &health, copy);
     out->size = static_cast<std::uint32_t>(copy);
+    return S_OK;
+}
+
+HRESULT Filter::SaveForNextLaunch(const pfvr::FrcConfigV1 *config, pfvr::FrcApplyV1 *result) {
+    if (!config || !result)
+        return E_POINTER;
+    if (config->size != 0 && config->size < sizeof(pfvr::FrcConfigV1))
+        return E_INVALIDARG;
+    result->ok = 0;
+    result->requiresReconnect = 0;
+    result->revision = 0;
+    result->reason[0] = 0;
+    std::lock_guard<std::mutex> lock(controlLock_);
+    pfvr::FrcValidationV1 check{};
+    check.size = sizeof(check);
+    validateConfigLocked(*config, check);
+    result->revision = controlRevision_;
+    if (!check.ok) {
+        wcsncpy_s(result->reason, check.reason, _TRUNCATE);
+        return S_OK;
+    }
+    if (!check.requiresReconnect) {
+        wcscpy_s(result->reason, L"nothing to defer; config is hot-applicable");
+        return S_OK;
+    }
+    SavedConfig saved{};
+    saved.revision = controlRevision_ + 1;
+    saved.enabled = config->enabled;
+    saved.mode = config->mode;
+    saved.radius = config->radius;
+    saved.gpu = config->gpu;
+    if (!storeSavedConfig(saved)) {
+        wcscpy_s(result->reason, L"could not write the saved config");
+        return S_OK;
+    }
+    result->ok = 1;
+    result->requiresReconnect = 1;
+    result->revision = saved.revision;
+    wcscpy_s(result->reason, L"saved for next launch");
     return S_OK;
 }
 
