@@ -1,7 +1,11 @@
 """Compare two sync_probe captures: per-event video-minus-audio offsets.
 
 Both captures must use the same probe build (one process clock for window luma
-and loopback audio). Use --seeks to drop events around the seek schedule.
+and loopback audio). Onsets are estimated at the threshold crossing between
+samples, which removes the half-sample lag of a plain "first sample above
+threshold" detector.
+
+Use --seeks to drop events around the seek schedule.
 """
 import argparse
 import json
@@ -9,33 +13,37 @@ import json
 import numpy as np
 
 
+def crossing_onsets(times, values, threshold, minimum, maximum):
+    onsets = []
+    i = 0
+    while i < len(values):
+        if values[i] <= threshold:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(values) and values[j + 1] > threshold:
+            j += 1
+        if minimum <= times[j] - times[i] <= maximum:
+            if i > 0 and values[i - 1] <= threshold:
+                frac = (threshold - values[i - 1]) / max(1e-9, values[i] - values[i - 1])
+                onsets.append(times[i - 1] + frac * (times[i] - times[i - 1]))
+            else:
+                onsets.append(times[i])
+        i = j + 1
+    return onsets
+
+
 def events(path):
     data = json.load(open(path))
     luma = np.array(data["luma"])
     times, values = luma[:, 0], luma[:, 1]
-    threshold = np.median(values) + 0.4 * (values.max() - np.median(values))
-    runs, start = [], None
-    for i, value in enumerate(values):
-        if value > threshold and start is None:
-            start = i
-        elif value <= threshold and start is not None:
-            runs.append((times[start], times[i - 1]))
-            start = None
-    if start is not None:
-        runs.append((times[start], times[-1]))
-    flashes = [a for a, b in runs if 0.08 <= b - a <= 1.0]
+    base = np.median(values)
+    flashes = crossing_onsets(times, values, base + 0.4 * (values.max() - base), 0.08, 1.0)
 
     audio = data["audio"]
     rms = np.array(audio["rms"])
     at = np.arange(len(rms)) * 0.01 + (audio["t0"] - data.get("probe_start", audio["t0"]))
-    limit = max(0.02, rms.max() * 0.3)
-    beeps, inside = [], False
-    for i, value in enumerate(rms):
-        if value > limit and not inside:
-            beeps.append(at[i])
-            inside = True
-        elif value <= limit * 0.5:
-            inside = False
+    beeps = crossing_onsets(at, rms, max(0.02, rms.max() * 0.3), 0.03, 0.5)
     n = min(len(flashes), len(beeps))
     return np.array([(flashes[i] - beeps[i]) * 1000.0 for i in range(n)]), flashes[:n]
 
