@@ -4,7 +4,6 @@
 //
 //   pf-preview.exe [file] [--seconds N] [--width W] [--height H]
 #include "frc/filter.hpp"
-#include "frc/osd.hpp"
 #include "ids.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -263,7 +262,7 @@ int wmain(int argc, wchar_t **argv) {
     // Players hand the renderer a child window of their UI; mimic that.
     HWND videoWindow = CreateWindowExW(
         0, cls.lpszClassName, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-        0, 0, width, height - 56, window, nullptr, cls.hInstance, nullptr);
+        0, 0, width, height, window, nullptr, cls.hInstance, nullptr);
 
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     IGraphBuilder *graph = nullptr;
@@ -355,8 +354,6 @@ int wmain(int argc, wchar_t **argv) {
 
     pfvr::IFrcStatus *status = nullptr;
     renderer->QueryInterface(pfvr::frcStatusId, reinterpret_cast<void **>(&status));
-    pfvr::IFrcSnapshot *snapshotStatus = nullptr;
-    renderer->QueryInterface(pfvr::frcSnapshotId, reinterpret_cast<void **>(&snapshotStatus));
 
     const DWORD start = GetTickCount();
     int tick = 0;
@@ -396,25 +393,6 @@ int wmain(int argc, wchar_t **argv) {
             pfvr::FrcCounters counters{};
             if (status)
                 status->Read(&counters);
-            pfvr::FrcSnapshotV1 snap{};
-            snap.size = 0;
-            if (snapshotStatus)
-                snapshotStatus->Read(&snap);
-            pfvr::OsdText osd{};
-            pfvr::formatOsd(snap, counters, pfvr::osdDisplayHz(), osd);
-            if (HDC dc = GetDC(window)) {
-                RECT strip{0, height - 56, width, height};
-                FillRect(dc, &strip, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, RGB(220, 220, 220));
-                for (int line = 0; line < 4; ++line) {
-                    RECT row{8, height - 52 + line * 13, width - 8,
-                             height - 52 + (line + 1) * 13};
-                    DrawTextW(dc, osd.lines[line], -1, &row,
-                              DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-                }
-                ReleaseDC(window, dc);
-            }
             std::wprintf(L"t=%2d in=%llu out=%llu dropped=%llu lum=%.1f\n", tick,
                          static_cast<unsigned long long>(counters.framesIn),
                          static_cast<unsigned long long>(counters.framesOut),
@@ -434,8 +412,6 @@ int wmain(int argc, wchar_t **argv) {
         control->Stop();
     if (status)
         status->Release();
-    if (snapshotStatus)
-        snapshotStatus->Release();
     if (video)
         video->Release();
     if (source)
@@ -459,5 +435,3 @@ int wmain(int argc, wchar_t **argv) {
         CoUninitialize();
     return 0;
 }
-
-

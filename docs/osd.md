@@ -40,18 +40,9 @@
 
 | 编号 | 内容 | 依赖 |
 | --- | --- | --- |
-| OSD-02 | 常驻简版与播放链显示（预览/属性页先行，再接 PotPlayer 浮层）——**预览与属性页已完成，浮层待做** | OSD-01 |
+| OSD-02 | 常驻简版与播放链显示（预览/属性页先行，再接 PotPlayer 浮层） | OSD-01 |
 | OSD-03 | 同步页与异常导出（分段时间线、环形记录、本地 JSON/CSV） | OSD-01、AV 事件 |
 | OSD-04 | 性能页（打包/上传/搜索/回读/合成/等待/Present 分列） | OSD-01、GPU 计时 |
 | OSD-05 | 算法页（相位、矢量、残差、置信度、切镜、ROI 冻结） | OSD-01、离线对照 |
 
 OSD-01 只提供数据；不改变渲染、不引入图形依赖。
-
-## 5. OSD-02 进展（预览/属性页）
-
-- 快照升级到 **v2**：追加分辨率、步长、balanced 半径、后端字符串（`frcValidBackend`）。
-- `renderer/frc/osd.hpp` 提供统一格式化：路径（interp/pass/10-bit pass）、格式（NV12/P010/P016）、源/目标帧率、in/out/rejected、绘制数、显示器刷新率（系统查询，失败显示“—”）、`late`、A/V（恒为“—”）、半径与步长。
-- 属性页 `Page::Activate` 现在同时读取 `IFrcStatus` 与 `IFrcSnapshot`，在计数信息后追加四行 OSD 摘要。
-- 预览工具 `pf-preview` 在窗口底部保留 56 px 状态条，每秒把同一四行文本用 GDI 绘制；视频子窗口只占上方区域。
-- 自动测试：`snapshotApi`（v2 字段、路径、后端、半径、过小 buffer）与 `filter_renderer`（渲染器路径/分辨率/后端）通过，全套 9/9。
-- **未完成**：PotPlayer 浮层（置顶/鼠标穿透/不抢焦点）、字幕共存、跨屏 DPI、全屏与不可用回退；本次环境里屏幕抓取（gdigrab/CopyFromScreen）挂起，预览状态条的截图验收留待可交互桌面。

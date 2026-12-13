@@ -31,7 +31,6 @@ enum FrcSnapshotValid : std::uint32_t {
     frcValidLate = 1u << 3,
     frcValidRenderer = 1u << 4,
     frcValidAudioVideo = 1u << 5, // production playback cannot measure this
-    frcValidBackend = 1u << 6,
 };
 enum FrcPath : std::uint32_t {
     frcPathUnknown = 0,
@@ -43,7 +42,7 @@ enum FrcPath : std::uint32_t {
 // are covered by frcValid* bits so the UI can print "-" instead of zero.
 struct FrcSnapshotV1 {
     std::uint32_t size = sizeof(FrcSnapshotV1);
-    std::uint32_t version = 2;
+    std::uint32_t version = 1;
     std::uint32_t valid = 0;
     std::uint32_t path = frcPathUnknown;
     std::uint32_t bits = 0;
@@ -65,10 +64,6 @@ struct FrcSnapshotV1 {
     std::uint32_t sourceNum = 0, sourceDen = 1;
     std::uint32_t targetNum = 0, targetDen = 1;
     std::uint32_t reserved[6] = {};
-    std::uint32_t width = 0, height = 0, stride = 0;
-    std::uint32_t radius = 0;
-    std::uint32_t displayHz = 0; // 0 = unknown / not measured by the filter
-    wchar_t backend[32] = L"";
 };
 inline constexpr GUID frcSnapshotId = {
     0x5e2b8d31, 0x7a44, 0x4c19, {0x9f, 0x62, 0x18, 0xd4, 0x7b, 0x03, 0xa6, 0x51}};

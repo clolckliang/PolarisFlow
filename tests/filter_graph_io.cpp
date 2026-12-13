@@ -1290,7 +1290,7 @@ void snapshotApi() {
         h.push(64, 0);
         h.push(64, 416667);
         const auto snapshot = h.snapshot();
-        require(snapshot.version == 2 && snapshot.size == sizeof(pfvr::FrcSnapshotV1),
+        require(snapshot.version == 1 && snapshot.size == sizeof(pfvr::FrcSnapshotV1),
                 "snapshot header");
         require((snapshot.valid & pfvr::frcValidCounters) != 0, "counters are valid");
         require((snapshot.valid & pfvr::frcValidPath) != 0, "path is valid");
@@ -1298,9 +1298,6 @@ void snapshotApi() {
         require(snapshot.bits == 8, "8-bit depth reported");
         require(snapshot.framesIn >= 2 && snapshot.framesOut >= 1, "counters populated");
         require(snapshot.sourceNum > 0 && snapshot.targetNum > 0, "rates populated");
-        require(snapshot.width == 320 && snapshot.height == 180, "resolution populated");
-        require(snapshot.backend[0] != 0, "backend populated");
-        require(snapshot.radius > 0, "radius populated");
 
         pfvr::IFrcSnapshot *iface = nullptr;
         check(h.filter->QueryInterface(pfvr::frcSnapshotId, reinterpret_cast<void **>(&iface)),
