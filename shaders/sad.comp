@@ -7,9 +7,12 @@ shared int source[64];
 shared int tile[40*40]; // maximum 8 + 2*16, populated only over the valid search area
 shared uvec2 keys[64];
 
-int pixel(int offset, ivec2 p) {
-    int pos=offset+p.y*width+p.x;
-    return int((data[pos>>2] >> (8*(pos&3))) & 255u);
+// Both frames are stored at the same padded stride the synthesis pass uses, so the
+// pair can stay resident between the estimate and its renders.
+int words() { return (width*height*3/2+3)/4; }
+int pixel(int base, ivec2 p) {
+    int pos=p.y*width+p.x;
+    return int((data[base+(pos>>2)] >> (8*(pos&3))) & 255u);
 }
 // Secondary key sorts by squared length, then signed dy and dx, regardless of lane order.
 uvec2 key(int sad, ivec2 v) {
@@ -32,16 +35,15 @@ void reduce(int lane, uvec2 value, int activeCount) {
 void main() {
     int lane=int(gl_LocalInvocationIndex);
     int direction=int(gl_WorkGroupID.z);
-    int n=width*height;
     ivec2 origin=ivec2(gl_WorkGroupID.xy)*stride;
     ivec2 size=ivec2(width,height);
     ivec2 extent=min(ivec2(8),size-origin);
     ivec2 lo=max(ivec2(-radius),-origin), hi=min(ivec2(radius),size-origin-extent);
     ivec2 span=hi-lo+1, dims=span+extent-1;
     ivec2 p=ivec2(lane%8,lane/8);
-    source[lane]=all(lessThan(p,extent)) ? pixel(direction*n,origin+p) : 0;
+    source[lane]=all(lessThan(p,extent)) ? pixel(direction*words(),origin+p) : 0;
     for(int i=lane;i<dims.x*dims.y;i+=64)
-        tile[i]=pixel((1-direction)*n,origin+lo+ivec2(i%dims.x,i/dims.x));
+        tile[i]=pixel((1-direction)*words(),origin+lo+ivec2(i%dims.x,i/dims.x));
     barrier();
 
     uvec2 best=uvec2(0xffffffffu);
@@ -81,7 +83,7 @@ void main() {
     if(lane==0) {
         ivec2 v=vectorOf(keys[0]);
         int index=int((gl_WorkGroupID.z*gl_NumWorkGroups.y+gl_WorkGroupID.y)*gl_NumWorkGroups.x+gl_WorkGroupID.x);
-        int dst=n/2+3*index;
+        int dst=2*words()+3*index;
         data[dst]=uint(v.x);
         data[dst+1]=uint(v.y);
         data[dst+2]=keys[0].x;

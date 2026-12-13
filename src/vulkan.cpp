@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <vulkan/vulkan.hpp>
 
@@ -13,6 +14,7 @@ namespace {
 struct Params {
     std::int32_t width, height, radiusOrPhase, stride, pelOrCount;
 };
+
 class VulkanMatcher final : public Matcher {
     vk::UniqueInstance instance;
     vk::PhysicalDevice gpu;
@@ -23,66 +25,180 @@ class VulkanMatcher final : public Matcher {
     vk::UniquePipeline search, synthesis;
     vk::UniqueCommandPool commands;
 
+    // Compute runs on device-local memory. Uploads and readbacks use separate host
+    // buffers: reads must come from cached memory, otherwise every byte of output is
+    // an uncached read from a write-combined mapping.
     struct Workspace {
-        vk::UniqueDeviceMemory memory;
-        vk::UniqueBuffer buffer;
+        vk::UniqueDeviceMemory frameMemory;
+        vk::UniqueBuffer frame;
+        vk::UniqueDeviceMemory uploadMemory;
+        vk::UniqueBuffer upload;
+        vk::UniqueDeviceMemory readbackMemory;
+        vk::UniqueBuffer readback;
         vk::UniqueDescriptorPool pool;
         vk::DescriptorSet set;
-        vk::DeviceSize capacity = 0;
-        Byte *mapped = nullptr;
+        vk::DeviceSize frameBytes = 0;
+        vk::DeviceSize uploadBytes = 0;
+        vk::DeviceSize readbackBytes = 0;
+        Byte *uploadPtr = nullptr;
+        Byte *readbackPtr = nullptr;
     };
     std::unique_ptr<Workspace> storage;
+    // Frames stay on the device between the pair estimate and its renders.
+    const Byte *residentFirst = nullptr;
+    const Byte *residentSecond = nullptr;
+    int residentWidth = -1;
+    int residentHeight = -1;
+    int residentBytes = -1;
     vk::UniqueCommandBuffer command;
     vk::UniqueFence complete;
 
-    void reserve(vk::DeviceSize bytes) {
-        if (storage && storage->capacity >= bytes)
-            return;
-        if (bytes > gpu.getProperties().limits.maxStorageBufferRange)
+    static std::optional<std::uint32_t>
+    memoryType(const vk::PhysicalDeviceMemoryProperties &props, std::uint32_t bits,
+               vk::MemoryPropertyFlags want) {
+        for (std::uint32_t i = 0; i < props.memoryTypeCount; ++i)
+            if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want)
+                return i;
+        return std::nullopt;
+    }
+
+    struct HostBuffer {
+        vk::UniqueDeviceMemory memory;
+        vk::UniqueBuffer buffer;
+        Byte *mapped = nullptr;
+        vk::DeviceSize bytes = 0;
+        bool cached = false;
+    };
+    HostBuffer makeHost(const vk::PhysicalDeviceMemoryProperties &props, vk::DeviceSize bytes,
+                        vk::MemoryPropertyFlags cached) {
+        HostBuffer out;
+        out.buffer = device->createBufferUnique(
+            {vk::BufferCreateInfo({}, bytes,
+                                  vk::BufferUsageFlagBits::eTransferSrc |
+                                      vk::BufferUsageFlagBits::eTransferDst)});
+        auto req = device->getBufferMemoryRequirements(*out.buffer);
+        auto coherent = vk::MemoryPropertyFlagBits::eHostVisible |
+                        vk::MemoryPropertyFlagBits::eHostCoherent;
+        auto type = memoryType(props, req.memoryTypeBits, coherent | cached);
+        if (!type)
+            type = memoryType(props, req.memoryTypeBits, coherent);
+        if (!type)
+            throw std::runtime_error("no coherent host-visible memory");
+        out.memory = device->allocateMemoryUnique({req.size, *type});
+        device->bindBufferMemory(*out.buffer, *out.memory, 0);
+        out.mapped = static_cast<Byte *>(device->mapMemory(*out.memory, 0, bytes));
+        out.bytes = bytes;
+        out.cached = (props.memoryTypes[*type].propertyFlags &
+                      vk::MemoryPropertyFlagBits::eHostCached) != vk::MemoryPropertyFlags{};
+        return out;
+    }
+
+    bool reserve(vk::DeviceSize frameBytes, vk::DeviceSize uploadBytes,
+                 vk::DeviceSize readbackBytes) {
+        if (storage && storage->frameBytes >= frameBytes &&
+            storage->uploadBytes >= uploadBytes && storage->readbackBytes >= readbackBytes)
+            return false;
+        // Buffers only grow: a later pass can ask for less than the current capacity.
+        if (storage) {
+            frameBytes = std::max(frameBytes, storage->frameBytes);
+            uploadBytes = std::max(uploadBytes, storage->uploadBytes);
+            readbackBytes = std::max(readbackBytes, storage->readbackBytes);
+        }
+        frameBytes = std::max<vk::DeviceSize>(frameBytes, 4);
+        uploadBytes = std::max<vk::DeviceSize>(uploadBytes, 4);
+        readbackBytes = std::max<vk::DeviceSize>(readbackBytes, 4);
+        if (frameBytes > gpu.getProperties().limits.maxStorageBufferRange)
             throw std::runtime_error("frame exceeds Vulkan storage buffer limit");
         auto next = std::make_unique<Workspace>();
-        next->buffer =
-            device->createBufferUnique({{}, bytes, vk::BufferUsageFlagBits::eStorageBuffer});
-        auto req = device->getBufferMemoryRequirements(*next->buffer);
         auto props = gpu.getMemoryProperties();
-        auto flags =
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
-        for (std::uint32_t i = 0; i < props.memoryTypeCount; ++i) {
-            if ((req.memoryTypeBits & (1u << i)) &&
-                (props.memoryTypes[i].propertyFlags & flags) == flags) {
-                next->memory = device->allocateMemoryUnique({req.size, i});
-                break;
-            }
-        }
-        if (!next->memory)
-            throw std::runtime_error("no coherent host-visible memory");
-        device->bindBufferMemory(*next->buffer, *next->memory, 0);
+        next->frame = device->createBufferUnique({vk::BufferCreateInfo(
+            {}, frameBytes, vk::BufferUsageFlagBits::eStorageBuffer |
+                                vk::BufferUsageFlagBits::eTransferSrc |
+                                vk::BufferUsageFlagBits::eTransferDst)});
+        auto frameReq = device->getBufferMemoryRequirements(*next->frame);
+        auto local = memoryType(props, frameReq.memoryTypeBits,
+                                vk::MemoryPropertyFlagBits::eDeviceLocal);
+        if (!local)
+            throw std::runtime_error("no device-local Vulkan memory");
+        next->frameMemory = device->allocateMemoryUnique({frameReq.size, *local});
+        device->bindBufferMemory(*next->frame, *next->frameMemory, 0);
+
+        auto upload = makeHost(props, uploadBytes, {});
+        auto readback = makeHost(props, readbackBytes, vk::MemoryPropertyFlagBits::eHostCached);
+        if (!readback.cached)
+            std::cerr << "Vulkan: no HOST_CACHED readback memory; frame readback may be slow\n";
+        next->uploadMemory = std::move(upload.memory);
+        next->upload = std::move(upload.buffer);
+        next->uploadPtr = upload.mapped;
+        next->readbackMemory = std::move(readback.memory);
+        next->readback = std::move(readback.buffer);
+        next->readbackPtr = readback.mapped;
+
         vk::DescriptorPoolSize poolSize(vk::DescriptorType::eStorageBuffer, 1);
         next->pool = device->createDescriptorPoolUnique({{}, 1, 1, &poolSize});
         next->set = device->allocateDescriptorSets({*next->pool, 1, &*set_layout}).front();
-        vk::DescriptorBufferInfo info(*next->buffer, 0, bytes);
+        vk::DescriptorBufferInfo info(*next->frame, 0, frameBytes);
         vk::WriteDescriptorSet write(next->set, 0, 0, 1, poolSize.type, nullptr, &info);
         device->updateDescriptorSets(1, &write, 0, nullptr);
-        next->mapped = static_cast<Byte *>(device->mapMemory(*next->memory, 0, bytes));
-        next->capacity = bytes;
-        if (storage)
-            device->unmapMemory(*storage->memory);
+
+        next->frameBytes = frameBytes;
+        next->uploadBytes = uploadBytes;
+        next->readbackBytes = readbackBytes;
+        if (storage) {
+            device->unmapMemory(*storage->uploadMemory);
+            device->unmapMemory(*storage->readbackMemory);
+        }
         storage = std::move(next);
+        residentFirst = residentSecond = nullptr;
+        residentWidth = residentHeight = -1;
+        residentBytes = -1;
+        return true;
     }
 
-    void dispatch(vk::Pipeline pipeline, Params p, unsigned x, unsigned y, unsigned z) {
+    static int pitch(Size s) { return (s.bytes() + 3) & ~3; }
+
+    // One submit per pass: staged upload, compute, staged readback, single fence wait.
+    void run(vk::Pipeline pipeline, Params p, unsigned x, unsigned y, unsigned z,
+             vk::DeviceSize uploadOffset, vk::DeviceSize uploadBytes,
+             vk::DeviceSize downloadOffset, vk::DeviceSize downloadBytes) {
         auto cmd = *command;
         cmd.reset();
         cmd.begin(vk::CommandBufferBeginInfo{});
-        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, 1, &storage->set, 0,
-                               nullptr);
-        cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(p), &p);
-        cmd.dispatch(x, y, z);
-        vk::MemoryBarrier barrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eHostRead);
-        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-                            vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
-                            nullptr);
+        if (uploadBytes) {
+            vk::MemoryBarrier host(vk::AccessFlagBits::eHostWrite,
+                                   vk::AccessFlagBits::eTransferRead);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eHost,
+                                vk::PipelineStageFlagBits::eTransfer, {}, 1, &host, 0, nullptr,
+                                0, nullptr);
+            vk::BufferCopy region(0, uploadOffset, uploadBytes);
+            cmd.copyBuffer(*storage->upload, *storage->frame, 1, &region);
+            vk::MemoryBarrier barrier(vk::AccessFlagBits::eTransferWrite,
+                                      vk::AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0,
+                                nullptr, 0, nullptr);
+        }
+        if (pipeline) {
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, 1, &storage->set,
+                                   0, nullptr);
+            cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(p), &p);
+            cmd.dispatch(x, y, z);
+            vk::MemoryBarrier barrier(vk::AccessFlagBits::eShaderWrite,
+                                      vk::AccessFlagBits::eTransferRead);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr,
+                                0, nullptr);
+        }
+        if (downloadBytes) {
+            vk::BufferCopy region(downloadOffset, 0, downloadBytes);
+            cmd.copyBuffer(*storage->frame, *storage->readback, 1, &region);
+            vk::MemoryBarrier host(vk::AccessFlagBits::eTransferWrite,
+                                   vk::AccessFlagBits::eHostRead);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                vk::PipelineStageFlagBits::eHost, {}, 1, &host, 0, nullptr, 0,
+                                nullptr);
+        }
         cmd.end();
         auto queue = device->getQueue(family, 0);
         vk::SubmitInfo submit(0, nullptr, nullptr, 1, &cmd);
@@ -92,21 +208,42 @@ class VulkanMatcher final : public Matcher {
             throw std::runtime_error("Vulkan compute pass did not finish");
     }
 
+    void uploadFrames(Size s, View a, View b) {
+        const auto stride = vk::DeviceSize(pitch(s));
+        reserve(2 * stride, 2 * stride, 0);
+        std::memcpy(storage->uploadPtr, a.data(), s.bytes());
+        std::memcpy(storage->uploadPtr + stride, b.data(), s.bytes());
+        run({}, {}, 0, 0, 0, 0, 2 * stride, 0, 0);
+        residentFirst = a.data();
+        residentSecond = b.data();
+        residentWidth = s.width;
+        residentHeight = s.height;
+        residentBytes = s.bytes();
+    }
+    bool resident(Size s, View a, View b) const {
+        return residentFirst == a.data() && residentSecond == b.data() &&
+               residentWidth == s.width && residentHeight == s.height &&
+               residentBytes == s.bytes();
+    }
+
     Frame warp(Size s, View a, View b, Search grid, int phase,
                std::span<const Projected> cells) override {
         static_assert(sizeof(Projected) == 3 * sizeof(std::int32_t));
-        const int bytes = s.bytes(), aligned = (bytes + 3) & ~3;
-        const int groups = (aligned / 4 + 63) / 64;
+        const auto bytes = vk::DeviceSize(s.bytes()), stride = vk::DeviceSize(pitch(s));
+        const std::size_t cellsBytes = cells.size_bytes();
+        // The synthesis shader runs 64 invocations and 64 output words per workgroup.
+        const int groups = int((stride / 4 + 63) / 64);
         const int cols = std::min(1024, groups);
-        reserve(3 * aligned + cells.size_bytes());
-        auto data = storage->mapped;
-        std::memcpy(data, a.data(), bytes);
-        std::memcpy(data + aligned, b.data(), bytes);
-        std::memcpy(data + 2 * aligned, cells.data(), cells.size_bytes());
-        dispatch(*synthesis, {s.width, s.height, phase, grid.stride, int(cells.size())}, cols,
-                 (groups + cols - 1) / cols, 1);
-        auto start = data + 2 * aligned + cells.size_bytes();
-        return Frame(start, start + bytes);
+        // The frames are normally already resident; re-upload only if a pyramid level
+        // or a workspace growth displaced them.
+        if (reserve(2 * stride + cellsBytes + stride, cellsBytes, stride) ||
+            !resident(s, a, b))
+            uploadFrames(s, a, b);
+        std::memcpy(storage->uploadPtr, cells.data(), cellsBytes);
+        run(*synthesis, {s.width, s.height, phase, grid.stride, int(cells.size())}, cols,
+            (groups + cols - 1) / cols, 1, 2 * stride, cellsBytes, 2 * stride + cellsBytes,
+            stride);
+        return Frame(storage->readbackPtr, storage->readbackPtr + bytes);
     }
 
   public:
@@ -155,24 +292,34 @@ class VulkanMatcher final : public Matcher {
         complete = device->createFenceUnique({});
     }
     ~VulkanMatcher() override {
-        if (storage)
-            device->unmapMemory(*storage->memory);
+        if (storage) {
+            device->unmapMemory(*storage->uploadMemory);
+            device->unmapMemory(*storage->readbackMemory);
+        }
     }
     Fields estimate(Size s, View a, View b, Search grid) override {
         validate(s, a, b, grid);
         static_assert(sizeof(Motion) == 3 * sizeof(std::int32_t));
-        const int n = s.pixels();
+        const auto stride = vk::DeviceSize(pitch(s));
         const std::size_t count = grid.count(s);
         const std::size_t fieldBytes = count * sizeof(Motion);
-        reserve(2 * n + 2 * fieldBytes);
-        auto data = storage->mapped;
-        std::memcpy(data, a.data(), n);
-        std::memcpy(data + n, b.data(), n);
-        dispatch(*search, {s.width, s.height, grid.radius, grid.stride, grid.pel}, grid.columns(s),
-                 grid.rows(s), 2);
+        // Reserve the synthesis layout as well: the first render must not resize the
+        // workspace, or the resident pair would be uploaded a second time.
+        reserve(3 * stride + fieldBytes, std::max(2 * stride, vk::DeviceSize(fieldBytes)),
+                std::max(2 * fieldBytes, stride));
+        std::memcpy(storage->uploadPtr, a.data(), s.bytes());
+        std::memcpy(storage->uploadPtr + stride, b.data(), s.bytes());
+        run(*search, {s.width, s.height, grid.radius, grid.stride, grid.pel}, grid.columns(s),
+            grid.rows(s), 2, 0, 2 * stride, 2 * stride, 2 * fieldBytes);
+        auto data = storage->readbackPtr;
         Fields fields{Field(count), Field(count)};
-        std::memcpy(fields.forward.data(), data + 2 * n, fieldBytes);
-        std::memcpy(fields.reverse.data(), data + 2 * n + fieldBytes, fieldBytes);
+        std::memcpy(fields.forward.data(), data, fieldBytes);
+        std::memcpy(fields.reverse.data(), data + fieldBytes, fieldBytes);
+        residentFirst = a.data();
+        residentSecond = b.data();
+        residentWidth = s.width;
+        residentHeight = s.height;
+        residentBytes = s.bytes();
         return fields;
     }
 };
