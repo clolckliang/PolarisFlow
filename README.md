@@ -2,9 +2,9 @@
 
 面向 **Radeon RX 590 8GB（Polaris）** 的视频插帧实验项目。目标是在 Windows 上用 PotPlayer 播放电影，先在 1080p 源分辨率完成插帧，再由 MPC Video Renderer 输出到 4K 显示器。优先解决人物轮廓重影、镜头平移抖动和切镜混帧。
 
-**v0.2 接入预览** 新增可选的 [Windows x64 MPC-VR 适配器](docs/mpcvr.md)、只读属性页和 Edition 输入时间戳观察器。当前播放器仍由原后端处理画面，PolarisFlow 尚未向播放器插帧。适配器已交叉编译，Windows 实播和 RX 590 帧耗时待验证。
+**v0.3 离线核心** 支持双向半像素匹配、多尺度运动搜索和 Vulkan NV12 合成。默认 balanced，快速横移可试 pyramid。用 [pf-bench](apps/benchmark.cpp) 测量本机耗时。尚未在 RX 590 上实测。
 
-**v0.1.0 离线核心** 可以转换定帧率 NV12 裸视频，比较 CPU 和 Vulkan 运动估计结果。下方示例使用离线核心。零拷贝、音频同步和 HDR 仍待开发。
+**播放器状态** 保留 [v0.2 MPC-VR 接入预览](docs/mpcvr.md) 的只读属性页和可选 PTS 观察器。当前适配器不向播放器插帧。需要旧接口时切换到 [archive/v0.2-preview](https://github.com/clolckliang/PolarisFlow/tree/archive/v0.2-preview)。新 CLI 以 `--vulkan` 取代旧的着色器路径，旧画质对照使用 `--mode=reference`。
 
 [算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md)
 
@@ -16,9 +16,9 @@ flowchart TD
     B -->|是| C["复制原帧"]
     B -->|否| D{"重复帧、切镜或片尾？"}
     D -->|是| E["保持前帧"]
-    D -->|否| F["CPU 或 Vulkan 双向 8×8 块匹配"]
-    F --> G["CPU 按时间、匹配误差和前后向一致性融合"]
-    G --> H["同分辨率 NV12 输出"]
+    D -->|否| F["双向块匹配与半像素细化"]
+    F --> G["投影到目标时刻并评估置信度"]
+    G --> H["CPU 或 Vulkan 合成 NV12"]
     C --> H
     E --> H
 ```
@@ -60,16 +60,25 @@ ffplay -f rawvideo -pixel_format nv12 -video_size 320x180 -framerate 60 build/cp
 cmake -S . -B build-vk -G "Visual Studio 17 2022" -A x64 -DPF_VULKAN=ON -DPF_GPU_TESTS=ON
 cmake --build build-vk --config Release --parallel
 ctest --test-dir build-vk -C Release -V
-.\build-vk\Release\pf-convert.exe 320 180 24 60 build/input.nv12 build/gpu.nv12 4 build-vk/sad.spv
+.\build-vk\Release\pf-convert.exe 320 180 24 60 build/input.nv12 build/gpu.nv12 4 --vulkan --stats
 Get-FileHash -Algorithm SHA256 -Path build/cpu.nv12,build/gpu.nv12
 ```
 
-检查 `Vulkan:` 后的设备名和两行哈希。相同输入、半径和构建环境下，参考实现的输出应逐字节一致。Vulkan 后端只执行运动搜索，随后同步回读，由 CPU 合成。即使已编译 Vulkan 后端，省略着色器参数也会走 CPU 路径。
+检查 `Vulkan:` 后的设备名和两行哈希。相同输入、半径和构建环境下，参考实现的输出应逐字节一致。Vulkan 版已内嵌两段 SPIR-V。省略 `--vulkan` 走 CPU。GPU 版保留主机投影、同步和回读。不要把本地软件 Vulkan 的计时当作 RX 590 性能。
+
+### 4. 跑 RX 590 基准
+
+```powershell
+.\build-vk\Release\pf-tests.exe --vulkan
+.\build-vk\Release\pf-bench.exe --vulkan
+```
+
+先确认 Vulkan 设备名。默认用 1920×1080 合成平移，预热两个源帧间隔，再记录 48 个间隔。加 `--quick` 只做 192×108 冒烟检查。每个源帧间隔 41.67 ms，60 Hz 每次显示间隔 16.67 ms。程序不计解码、字幕、4K 缩放和呈现，无法从计时直接推断掉帧率。
 
 ## 命令行参数
 
 ```text
-pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius [sad.spv]]
+pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius] [--mode=balanced|pyramid|dense|overlap|blend|reference] [--vulkan] [--stats]
 ```
 
 | 参数 | 约束与示例 |
@@ -78,8 +87,13 @@ pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius [sad.spv]]
 | 输入、输出帧率 | 正整数或正整数分数，如 `24000/1001 60000/1001`。倍率范围 1 到 16。不能填 `23.976` |
 | 输入 | 逐行、8-bit NV12，Y 平面在前、UV 交错在后，无行填充。每帧字节数为宽 × 高 × 3 / 2 |
 | 输出 | 使用新文件名。程序拒绝覆盖已有文件。帧数为输入帧数乘帧率比后向上取整，最后一帧保持到片尾 |
-| 搜索半径 | 默认 4，允许 0 到 16，单位为亮度像素。0 只搜索零位移 |
-| 着色器 | 可选。使用本次构建生成的 `sad.spv`，前面必须显式填写半径 |
+| 搜索半径 | pyramid 默认 16，其余默认 4。允许 0 到 16，单位为亮度像素。0 只搜索零位移 |
+| --mode=balanced | 默认。8×8 块，步长 8，半像素细化 |
+| --mode=pyramid | 最多三层搜索。半径大于 4 时启用粗层，超过 8 时尝试第三层 |
+| --mode=overlap / dense | 步长 4，分别使用整数或半像素搜索。用于拆分重叠与精度的影响 |
+| --mode=blend / reference | 按时间线性混合或使用旧版整数块算法。两者均保护硬切 |
+| --vulkan | 使用 Vulkan 执行搜索和新合成内核。reference 只加速搜索。blend 不接受此参数 |
+| --stats | 输出帧对准备与每次合成的墙钟耗时分位数，含传输和等待，不含文件读写 |
 
 ## Linux 开发与回归
 
@@ -101,10 +115,10 @@ ctest --test-dir build-vk -V
 | --- | --- | --- |
 | 采样时刻是否正确 | 分数帧率、整数倍率、原帧和片尾保护有回归测试 | 播放器实际时间戳、跳转和丢包 |
 | 两种后端是否一致 | CPU 与软件 Vulkan 在测试片上逐字节一致 | RX 590 驱动上的相同测试 |
-| 插帧是否提高画质 | [合成样片实验](docs/validation.md)中，当前算法优于保持前帧，落后于两帧平均 | 运动边界、遮挡和真实电影片段 |
+| 插帧是否提高画质 | [合成样片实验](docs/validation.md)中，balanced 在四组测试上均超过旧版，30→60 合成片仍低于线性混合 | 运动边界、遮挡和真实电影片段 |
 | 1080p 能否实时播放 | 尚无 RX 590 实机数据 | 分阶段计时、帧间隔和丢帧数 |
 
-下一步先测量并减少 Vulkan 的重复分配与同步等待，再评估分层运动搜索、亚像素细化和遮挡处理。详见[设计与验证计划](docs/design.md)。MPC-VR-Edition 已固定为可选子模块。AMD FidelityFX 和 Arm NFRU 仅作为研究参考。
+下一步验证 RX 590 上的同步与传输开销，然后评估 D3D11 共享纹理、遮挡区域和字幕后合成。[设计说明](docs/design.md) 记录了取舍和参考资料。
 
 ## 代码导航
 
@@ -112,7 +126,9 @@ ctest --test-dir build-vk -V
 | --- | --- |
 | [适配器](renderer/host.cpp) 和 [后端准备脚本](renderer/prepare.py) | DirectShow 聚合、属性页及可选时间戳观察 |
 | [MVUtensils 对照](tools/compare_mvu.py) | 在相同的留出帧上比较整像素、半像素和重叠块 |
-| [flow.hpp](include/polaris/flow.hpp) 和 [flow.cpp](src/flow.cpp) | 帧率调度、CPU 搜索、帧对和画面合成 |
+| [flow.hpp](include/polaris/flow.hpp) 和 [flow.cpp](src/flow.cpp) | 帧率调度、帧对、切镜和旧参考路径 |
+| [search.cpp](src/search.cpp) 和 [pyramid.cpp](src/pyramid.cpp) | CPU 搜索、多尺度候选验证 |
+| [synthesis.cpp](src/synthesis.cpp)、[warp.inc](shaders/warp.inc) 和 [warp.comp](shaders/warp.comp) | 目标时刻投影、共享定点内核和 Vulkan 合成 |
 | [vulkan.cpp](src/vulkan.cpp) 和 [sad.comp](shaders/sad.comp) | 设备选择、数据传输、计算派发和块匹配 |
 | [convert.cpp](apps/convert.cpp) 和 [d3d11_probe.c](apps/d3d11_probe.c) | 离线转换与 Windows 能力查询 |
 | [core.cpp](tests/core.cpp) 和 [cli.py](tests/cli.py) | 算法、后端一致性和命令行测试 |

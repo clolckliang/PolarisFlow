@@ -1,0 +1,65 @@
+VS R82 MVUtensils PluginVersion(major=10, minor=0)
+
+testsrc2 30->60 held=30
+truth 760cca3c52c2f32c6eb731b12e062c64eeb95b2264edb9080b0702b426c18caa
+input 90d423fd280e83bf7f17a69d50a68f7aabf54102cc410d89479bbcda6f4db7be
+hold                     Y=28.707 UV=26.038
+reference                Y=29.831 UV=29.282
+blend                    Y=31.001 UV=28.826
+balanced                 Y=30.902 UV=30.107
+overlap                  Y=30.705 UV=30.330
+dense                    Y=30.711 UV=30.327
+pyramid                  Y=30.906 UV=30.106
+MVU 1/0 extra=True       Y=30.796 UV=28.966
+MVU 1/4 extra=True       Y=31.050 UV=29.247
+MVU 2/0 extra=True       Y=31.092 UV=30.174
+MVU 2/4 extra=True       Y=31.232 UV=30.243
+MVU 2/4 extra=False      Y=31.219 UV=30.204
+
+testsrc2 24->60 held=48
+truth 69710388a2e0c4d3adff7770c9d981831969067b85d3e5d9f42b58630b24ad1e
+input b680b56f45538e0ceca607fbe171b25168d9077f01c3338d7cb492bf56b47ada
+hold                     Y=28.196 UV=25.387
+reference                Y=30.973 UV=30.361
+blend                    Y=30.951 UV=28.798
+balanced                 Y=31.690 UV=30.852
+overlap                  Y=31.586 UV=31.081
+dense                    Y=31.588 UV=31.075
+pyramid                  Y=31.661 UV=30.837
+MVU 1/0 extra=True       Y=30.688 UV=27.839
+MVU 1/4 extra=True       Y=30.668 UV=27.768
+MVU 2/0 extra=True       Y=31.233 UV=30.076
+MVU 2/4 extra=True       Y=31.199 UV=29.835
+MVU 2/4 extra=False      Y=31.165 UV=29.795
+
+bigbuckbunny 25/2->25 held=30
+truth ad78334c2e883df48e268031382f86efa8b74d8e203f44d4c0d3fc7fa1423816
+input c233c40f9ee388709b5f7fb404e6c4c23bc71fc6ee34046e59bfc78a58449f3e
+hold                     Y=28.937 UV=45.801
+reference                Y=33.193 UV=48.795
+blend                    Y=31.986 UV=49.201
+balanced                 Y=33.349 UV=49.779
+overlap                  Y=33.464 UV=49.806
+dense                    Y=33.297 UV=49.717
+pyramid                  Y=35.346 UV=50.749
+MVU 1/0 extra=True       Y=34.102 UV=46.626
+MVU 1/4 extra=True       Y=34.746 UV=46.836
+MVU 2/0 extra=True       Y=34.121 UV=46.709
+MVU 2/4 extra=True       Y=34.689 UV=46.889
+MVU 2/4 extra=False      Y=34.556 UV=46.760
+
+bikes 25/2->25 held=30
+truth 7afab60f22e4547632b5d22d71e78137b549e419b0ca6c61f2211a7aa046547b
+input 96a0992f516faeda837ac5c9b9bfdf3a5d7f5032e06963f201ec23024e1384da
+hold                     Y=25.870 UV=48.938
+reference                Y=26.777 UV=50.202
+blend                    Y=26.577 UV=49.779
+balanced                 Y=26.937 UV=50.425
+overlap                  Y=26.948 UV=50.452
+dense                    Y=26.944 UV=50.458
+pyramid                  Y=27.615 UV=50.910
+MVU 1/0 extra=True       Y=27.595 UV=49.742
+MVU 1/4 extra=True       Y=28.166 UV=49.911
+MVU 2/0 extra=True       Y=27.759 UV=50.236
+MVU 2/4 extra=True       Y=28.354 UV=50.424
+MVU 2/4 extra=False      Y=28.090 UV=50.138

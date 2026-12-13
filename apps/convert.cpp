@@ -2,7 +2,9 @@
 #ifdef PF_VULKAN
 #include "polaris/vulkan.hpp"
 #endif
+#include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -26,27 +28,81 @@ Rate rate(std::string_view text) {
         return {number(text), 1};
     return {number(text.substr(0, sep)), number(text.substr(sep + 1))};
 }
+struct Times {
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> ms;
+    void add(Clock::time_point start) {
+        ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
+    void print(const char *name) {
+        if (ms.empty())
+            return;
+        std::sort(ms.begin(), ms.end());
+        auto q = [&](int rank) { return ms[(ms.size() * rank - 1) / 100]; };
+        std::cerr << name << " n=" << ms.size() << " p50_ms=" << q(50) << " p95_ms=" << q(95)
+                  << " p99_ms=" << q(99) << "\n";
+    }
+};
+Mode parseMode(std::string_view mode) {
+    if (mode == "reference")
+        return Mode::Reference;
+    if (mode == "blend")
+        return Mode::Blend;
+    if (mode == "balanced")
+        return Mode::Balanced;
+    if (mode == "overlap")
+        return Mode::Overlap;
+    if (mode == "pyramid")
+        return Mode::Pyramid;
+    if (mode == "dense")
+        return Mode::Dense;
+    throw std::invalid_argument("unknown mode");
+}
 } // namespace
 int main(int argc, char **argv) try {
-    if (argc != 7 && argc != 8 && argc != 9) {
-        std::cerr << "Usage: pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius "
-                     "[sad.spv]]\n";
+    if (argc < 7) {
+        std::cerr
+            << "Usage: pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius] "
+               "[--mode=balanced|pyramid|dense|overlap|blend|reference] [--vulkan] [--stats]\n";
         return 2;
     }
     Size s{number(argv[1]), number(argv[2])};
     int bytes = s.bytes();
     Cadence clock(rate(argv[3]), rate(argv[4]));
-    int radius = argc >= 8 ? number(argv[7]) : 4;
+    int radius = 4;
+    bool explicitRadius = false;
+    std::string_view modeName = "balanced";
+    bool vulkan = false, stats = false;
+    for (int i = 7; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg.starts_with("--mode="))
+            modeName = arg.substr(7);
+        else if (arg == "--vulkan")
+            vulkan = true;
+        else if (arg == "--stats")
+            stats = true;
+        else if (i == 7 && !arg.starts_with("--")) {
+            radius = number(arg);
+            explicitRadius = true;
+        } else
+            throw std::invalid_argument("unknown option (use --vulkan instead of an SPIR-V path)");
+    }
+    Mode mode = parseMode(modeName);
+    if (!explicitRadius && mode == Mode::Pyramid)
+        radius = 16;
     if (radius < 0 || radius > 16)
         throw std::invalid_argument("radius outside 0..16");
     std::unique_ptr<Matcher> matcher = std::make_unique<CpuMatcher>();
-    if (argc == 9) {
+    if (vulkan) {
+        if (mode == Mode::Blend)
+            throw std::invalid_argument("blend has no motion search");
 #ifdef PF_VULKAN
-        matcher = make_vulkan(argv[8]);
+        matcher = make_vulkan();
 #else
-        throw std::runtime_error("build with PF_VULKAN=ON to use a shader");
+        throw std::runtime_error("build with PF_VULKAN=ON to use Vulkan");
 #endif
     }
+    Times setup, synthesis;
     namespace fs = std::filesystem;
     auto length = fs::file_size(argv[5]);
     if (!length || length % bytes)
@@ -75,10 +131,17 @@ int main(int argc, char **argv) try {
                 write(a);
             else {
                 if (!pair) {
-                    pair = std::make_unique<Pair>(s, a, b, *matcher, radius);
+                    auto start = Times::Clock::now();
+                    pair = std::make_unique<Pair>(s, a, b, *matcher, radius, mode);
+                    if (stats)
+                        setup.add(start);
                     cuts += pair->cut();
                 }
-                write(pair->render(slot.phase));
+                auto start = Times::Clock::now();
+                auto generated = pair->render(slot.phase);
+                if (stats)
+                    synthesis.add(start);
+                write(generated);
             }
             ++count;
             slot = clock.next();
@@ -87,6 +150,15 @@ int main(int argc, char **argv) try {
     }
     out.close();
     std::cerr << "input=" << length / bytes << " output=" << count << " cuts=" << cuts << "\n";
+    if (stats) {
+        std::cerr << "mode=" << modeName << " radius=" << radius << " search="
+                  << (mode == Mode::Blend ? "none"
+                      : vulkan            ? "vulkan"
+                                          : "cpu")
+                  << "\n";
+        setup.print("pair");
+        synthesis.print("synthesis");
+    }
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "pf-convert: " << e.what() << "\n";

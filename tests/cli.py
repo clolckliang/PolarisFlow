@@ -33,3 +33,15 @@ with tempfile.TemporaryDirectory() as directory:
     src.write_bytes(a[:-1])
     run(src, dst, success=False)
     assert not dst.exists()
+    src.write_bytes(a + b)
+    cmd = [sys.argv[1], "4", "4", "24", "60", src, dst, "4"]
+    for arg in ("--mode=undefined", "sad.spv", "--wrong-option"):
+        assert subprocess.run(cmd + [arg], capture_output=True).returncode != 0
+        assert not dst.exists()
+    for mode in ("reference", "balanced", "blend", "overlap", "dense", "pyramid"):
+        stats = subprocess.run(cmd + ["--mode=" + mode, "--stats"], capture_output=True, check=True)
+        assert b"pair n=1" in stats.stderr and b"synthesis n=2" in stats.stderr
+        assert dst.read_bytes() == a * 3 + b * 2
+        dst.unlink()
+    result = subprocess.run(cmd[:-1] + ["--mode=pyramid", "--stats"], capture_output=True, check=True)
+    assert b"radius=16" in result.stderr

@@ -38,22 +38,41 @@ struct Motion {
     bool operator==(const Motion &) const = default;
 };
 using Field = std::vector<Motion>;
+// Motion is measured in 1/pel luma pixels. The final grid cell can be partial.
+struct Search {
+    int radius = 4, stride = block, pel = 1;
+    int columns(Size s) const;
+    int rows(Size s) const;
+    int count(Size s) const;
+};
+struct Fields {
+    Field forward, reverse;
+    bool operator==(const Fields &) const = default;
+};
+enum class Mode { Reference, Blend, Balanced, Dense, Overlap, Pyramid };
+// Preweighted Q8 motion, with confidence in [0,1024].
+struct Projected {
+    std::int32_t x, y, weight;
+};
 class Matcher {
+    friend class Pair;
+    virtual Frame warp(Size, View, View, Search, int phase, std::span<const Projected>);
+
   public:
     virtual ~Matcher() = default;
-    // Displacements in luma pixels from source to target. Partial edge blocks allowed.
-    virtual Field match(Size size, View source, View target, int radius) = 0;
+    virtual Fields estimate(Size, View, View, Search) = 0;
+    Field match(Size s, View a, View b, int radius) { return estimate(s, a, b, {radius}).forward; }
 };
 class CpuMatcher final : public Matcher {
   public:
-    Field match(Size, View, View, int) override;
+    Fields estimate(Size, View, View, Search) override;
 };
-void validate(Size, View, View, int);
+void validate(Size, View, View, Search);
 
-// Holds borrowed input views. Keep both source frames alive and unchanged.
+// Holds borrowed input views. Keep both frames unchanged and the matcher alive.
 class Pair {
   public:
-    Pair(Size size, View a, View b, Matcher &matcher, int radius = 4);
+    Pair(Size size, View a, View b, Matcher &matcher, int radius = 4, Mode mode = Mode::Balanced);
     bool cut() const { return cut_; }
     Frame render(double phase) const;
 
@@ -61,6 +80,12 @@ class Pair {
     Size size_;
     View a_, b_;
     bool cut_ = false, same_ = false;
-    Field forward_, reverse_;
+    Matcher &matcher_;
+    Mode mode_;
+    Search grid_;
+    Fields fields_;
+    void extendSearch();
+    static void verify(Size, const Fields &, Search);
+    Frame synthesize(double phase) const;
 };
 } // namespace polaris

@@ -1,0 +1,70 @@
+#include "polaris/flow.hpp"
+#include <algorithm>
+#include <cmath>
+
+namespace polaris {
+namespace {
+// Each level is legal NV12. Only luma participates in the search.
+Frame reduce(Size s, View input, Size half) {
+    Frame output(half.bytes(), 128);
+    for (int y = 0; y < half.height; ++y)
+        for (int x = 0; x < half.width; ++x) {
+            int k = std::min(2 * y, s.height - 2) * s.width + std::min(2 * x, s.width - 2);
+            output[y * half.width + x] = Byte(
+                (input[k] + input[k + 1] + input[k + s.width] + input[k + s.width + 1] + 2) / 4);
+        }
+    return output;
+}
+
+// Check nearby coarse hypotheses against the *original* luma at the fine block.
+// Keep the finer solution on ties. Each hypothesis is an integer displacement here.
+void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coarse, int scale,
+           int limit) {
+    Search grid{4, 4, 2};
+    const int cols = grid.columns(low), rows = grid.rows(low);
+    for (int y = 0, index = 0; y < s.height; y += block)
+        for (int x = 0; x < s.width; x += block, ++index) {
+            Motion &best = fine[index];
+            if (!best.sad)
+                continue;
+            int w = std::min(block, s.width - x), h = std::min(block, s.height - y);
+            int gx = (x + block / 2) / (4 * scale) - 1, gy = (y + block / 2) / (4 * scale) - 1;
+            for (int j = std::max(0, gy); j <= std::min(gy + 1, rows - 1); ++j)
+                for (int i = std::max(0, gx); i <= std::min(gx + 1, cols - 1); ++i) {
+                    auto m = coarse[j * cols + i];
+                    int dx = m.x * scale / 2, dy = m.y * scale / 2;
+                    if (std::abs(dx) > limit || std::abs(dy) > limit || x + dx < 0 ||
+                        x + dx + w > s.width || y + dy < 0 || y + dy + h > s.height ||
+                        (std::abs(dx) <= 4 && std::abs(dy) <= 4))
+                        continue;
+                    int sad = 0;
+                    for (int v = 0; v < h && sad < best.sad; ++v) {
+                        int pos = (y + v) * s.width + x, target = pos + dy * s.width + dx;
+                        for (int u = 0; u < w; ++u)
+                            sad += std::abs(int(src[pos + u]) - dst[target + u]);
+                    }
+                    if (sad < best.sad)
+                        best = {dx * 2, dy * 2, sad};
+                }
+        }
+}
+} // namespace
+
+void Pair::extendSearch() {
+    Size from = size_;
+    Frame a, b;
+    for (int scale : {2, 4}) {
+        if (grid_.radius <= 2 * scale || from.width < 16 || from.height < 16)
+            break;
+        Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
+        a = reduce(from, scale == 2 ? a_ : View(a), low);
+        b = reduce(from, scale == 2 ? b_ : View(b), low);
+        Search grid{std::min(4, (grid_.radius + scale - 1) / scale), 4, 2};
+        auto coarse = matcher_.estimate(low, a, b, grid);
+        verify(low, coarse, grid);
+        merge(size_, a_, b_, fields_.forward, low, coarse.forward, scale, grid_.radius);
+        merge(size_, b_, a_, fields_.reverse, low, coarse.reverse, scale, grid_.radius);
+        from = low;
+    }
+}
+} // namespace polaris

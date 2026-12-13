@@ -5,6 +5,7 @@
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 using namespace polaris;
 namespace {
 void check(bool ok, const char *what) {
@@ -66,7 +67,86 @@ void motion(Matcher &m) {
     Frame u{40, 40, 40, 40, 32, 170}, v{40, 40, 40, 40, 64, 150};
     check(Pair(tiny, u, v, m).render(.25) == Frame{40, 40, 40, 40, 40, 165}, "UV order");
 }
+void fractional(Matcher &matcher) {
+    Size s{42, 30};
+    auto target = pattern(s, 0);
+    for (int sign : {-1, 1}) {
+        Frame src = target;
+        for (int y = 1; y < s.height - 1; ++y)
+            for (int x = 1; x < s.width - 1; ++x) {
+                int k = y * s.width + x;
+                src[k] = Byte((target[k] + target[k + sign] + 1) / 2);
+            }
+        Search grid{3, 4, 2};
+        auto fields = matcher.estimate(s, src, target, grid);
+        check(fields.forward[2 * grid.columns(s) + 2] == Motion{sign, 0, 0},
+              "signed half-pixel minimum");
+        auto bounded = matcher.estimate(s, src, target, {0, 4, 2});
+        for (auto m : bounded.forward)
+            check(!m.x && !m.y, "refinement exceeded radius");
+    }
+    rejects([&] { matcher.estimate(s, target, target, {1, 2, 2}); });
+    rejects([&] { matcher.estimate(s, target, target, {1, 4, 3}); });
+    check(Search{4, 4, 2}.count({10, 14}) == 6, "overlap edge coverage");
+}
+void stress(Matcher &matcher) {
+    CpuMatcher cpu;
+    unsigned seed = 43;
+    auto noise = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return Byte(seed >> 24);
+    };
+    for (Size s : {Size{42, 42}, Size{10, 6}, Size{82, 54}, Size{2, 2}, Size{6, 10}}) {
+        Frame a(s.bytes()), b(s.bytes());
+        for (int i = 0; i < s.bytes(); ++i) {
+            a[i] = noise();
+            b[i] = i < s.pixels() ? Byte(a[i] ^ 7) : noise();
+        }
+        // Spatial permutation preserves the histogram. Exercise nonuniform UV and padded tails.
+        for (int i = 0; i < s.pixels() / 2; ++i)
+            std::swap(b[i], b[s.pixels() - 1 - i]);
+        for (Search grid : {Search{16, 4, 2}, Search{3, 8, 2}, Search{4, 4, 1}})
+            check(matcher.estimate(s, a, b, grid) == cpu.estimate(s, a, b, grid),
+                  "bidirectional parity");
+        for (Mode mode : {Mode::Reference, Mode::Balanced, Mode::Dense, Mode::Overlap,
+                          Mode::Pyramid, Mode::Blend}) {
+            int radius = mode == Mode::Pyramid ? 16 : 4;
+            Pair actual(s, a, b, matcher, radius, mode), ref(s, a, b, cpu, radius, mode);
+            check(!actual.cut() && actual.render(0) == a && actual.render(1) == b, "endpoints");
+            for (double t : {.2, .4, .8, .6, .5})
+                check(actual.render(t) == ref.render(t), "phase or packed UV mismatch");
+        }
+    }
+}
+struct NoSearch final : Matcher {
+    Fields estimate(Size, View, View, Search) override {
+        throw std::runtime_error("unexpected motion search");
+    }
+};
+void fallback() {
+    NoSearch matcher;
+    Size s{2, 2};
+    Frame a{40, 40, 40, 40, 10, 200}, b{44, 44, 44, 44, 30, 100};
+    check(Pair(s, a, b, matcher, 4, Mode::Blend).render(.25) == Frame{41, 41, 41, 41, 15, 175},
+          "weighted blend");
+    for (Mode mode : {Mode::Reference, Mode::Balanced, Mode::Dense, Mode::Overlap, Mode::Pyramid,
+                      Mode::Blend}) {
+        Frame white(s.bytes(), 235);
+        Pair cut(s, a, white, matcher, 4, mode);
+        check(cut.cut() && cut.render(.8) == a && cut.render(1) == white, "cut bypass");
+        check(Pair(s, a, a, matcher, 4, mode).render(.4) == a, "static bypass");
+    }
+}
 void parity(Matcher &matcher) {
+    Size large{128, 64};
+    auto a0 = pattern(large, 0), b12 = pattern(large, 12), mid = pattern(large, 6);
+    Pair wide(large, a0, b12, matcher, 16, Mode::Pyramid);
+    auto actual = wide.render(.5);
+    for (int y = 16; y < 48; ++y)
+        for (int x = 32; x < 96; ++x)
+            check(actual[y * 128 + x] == mid[y * 128 + x], "multi-scale 12px pan");
+    fractional(matcher);
+    stress(matcher);
     CpuMatcher cpu;
     for (auto s : {Size{2, 2}, Size{18, 14}, Size{64, 34}}) {
         auto a = pattern(s, 0), b = pattern(s, 1);
@@ -84,17 +164,21 @@ void parity(Matcher &matcher) {
 } // namespace
 int main(int argc, char **argv) try {
     timing();
+    fallback();
     CpuMatcher cpu;
     motion(cpu);
     parity(cpu);
 #ifdef PF_VULKAN
-    if (argc == 2) {
-        auto gpu = make_vulkan(argv[1]);
+    if (argc == 2 && std::string_view(argv[1]) == "--vulkan") {
+        auto gpu = make_vulkan();
         motion(*gpu);
         parity(*gpu);
+    } else if (argc != 1) {
+        throw std::invalid_argument("expected --vulkan");
     }
 #else
-    (void)argc;
+    if (argc != 1)
+        throw std::invalid_argument("CPU build only");
     (void)argv;
 #endif
     std::cout << "pass\n";

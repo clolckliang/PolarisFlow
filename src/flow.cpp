@@ -38,38 +38,11 @@ Sample Cadence::next() {
     return slot;
 }
 
-void validate(Size s, View a, View b, int radius) {
-    if (a.size() != std::size_t(s.bytes()) || b.size() != a.size() || radius < 0 || radius > 16)
-        throw std::invalid_argument("bad NV12 size or search radius outside 0..16");
-}
-
-Field CpuMatcher::match(Size s, View a, View b, int radius) {
-    validate(s, a, b, radius);
-    Field result;
-    result.reserve(s.blocks());
-    for (int y = 0; y < s.height; y += block)
-        for (int x = 0; x < s.width; x += block) {
-            int w = std::min(s.width - x, block), h = std::min(s.height - y, block);
-            Motion best{0, 0, std::numeric_limits<int>::max()};
-            for (int dy = std::max(-radius, -y); dy <= std::min(radius, s.height - h - y); ++dy)
-                for (int dx = std::max(-radius, -x); dx <= std::min(radius, s.width - w - x);
-                     ++dx) {
-                    int cost = 0;
-                    for (int j = 0; j < h && cost <= best.sad; ++j)
-                        for (int i = 0; i < w; ++i) {
-                            int k = (y + j) * s.width + x + i;
-                            cost += std::abs(int(a[k]) - int(b[k + dy * s.width + dx]));
-                        }
-                    if (cost < best.sad ||
-                        (cost == best.sad && dx * dx + dy * dy < best.x * best.x + best.y * best.y))
-                        best = {dx, dy, cost};
-                }
-            result.push_back(best);
-        }
-    return result;
-}
-Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius) : size_(s), a_(a), b_(b) {
-    validate(s, a, b, radius);
+Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
+    : size_(s), a_(a), b_(b), matcher_(matcher), mode_(mode),
+      grid_{radius, (mode == Mode::Dense || mode == Mode::Overlap) ? 4 : 8,
+            (mode == Mode::Dense || mode == Mode::Balanced || mode == Mode::Pyramid) ? 2 : 1} {
+    validate(s, a, b, grid_);
     same_ = std::equal(a.begin(), a.end(), b.begin());
     if (same_)
         return;
@@ -85,13 +58,24 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius) : size_(s), a_(
     cut_ = distance > 1.30 * s.pixels();
     if (cut_)
         return;
-    forward_ = matcher.match(s, a, b, radius);
-    reverse_ = matcher.match(s, b, a, radius);
-    for (const auto *field : {&forward_, &reverse_}) {
-        if (field->size() != std::size_t(s.blocks()))
+    if (mode == Mode::Blend)
+        return;
+    Search fine = grid_;
+    if (mode == Mode::Pyramid)
+        fine.radius = std::min(radius, 4);
+    fields_ = matcher.estimate(s, a, b, fine);
+    verify(s, fields_, fine);
+    if (mode == Mode::Pyramid)
+        extendSearch();
+}
+void Pair::verify(Size s, const Fields &fields, Search grid) {
+    const int limit = grid.radius * grid.pel;
+    for (const auto *field : {&fields.forward, &fields.reverse}) {
+        if (field->size() != std::size_t(grid.count(s)))
             throw std::runtime_error("bad field size");
         for (auto v : *field)
-            if (v.x < -radius || v.x > radius || v.y < -radius || v.y > radius || v.sad < 0)
+            if (v.x < -limit || v.x > limit || v.y < -limit || v.y > limit || v.sad < 0 ||
+                v.sad > 255 * block * block)
                 throw std::runtime_error("bad motion vector");
     }
 }
@@ -115,7 +99,14 @@ Frame Pair::render(double t) const {
     if (t == 0 || same_ || cut_)
         return Frame(a_.begin(), a_.end());
     auto s = size_;
+    if (mode_ != Mode::Reference && mode_ != Mode::Blend)
+        return synthesize(t);
     Frame out(s.bytes());
+    if (mode_ == Mode::Blend) {
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = Byte(std::lround(std::lerp(double(a_[i]), double(b_[i]), t)));
+        return out;
+    }
     const int cols = s.columns();
     auto at = [&](const Field &f, int x, int y) {
         return f[(std::clamp(y, 0, s.height - 1) / block) * cols +
@@ -134,9 +125,9 @@ Frame Pair::render(double t) const {
         for (int y = 0; y < s.height / scale; ++y)
             for (int x = 0; x < s.width / scale; ++x) {
                 int px = x * scale, py = y * scale;
-                auto f = at(forward_, px, py), r = at(reverse_, px, py);
-                double wa = (1 - t) * trust(f, reverse_, px, py),
-                       wb = t * trust(r, forward_, px, py);
+                auto f = at(fields_.forward, px, py), r = at(fields_.reverse, px, py);
+                double wa = (1 - t) * trust(f, fields_.reverse, px, py),
+                       wb = t * trust(r, fields_.forward, px, py);
                 for (int c = 0; c < scale; ++c) {
                     auto sample = [&](View v, Motion m, double p) {
                         return bilinear(v, s.width, s.width / scale, s.height / scale, scale, c,

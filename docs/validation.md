@@ -1,132 +1,48 @@
-# 如何验证插帧结果
+# PolarisFlow v0.3 验证记录
 
-[返回快速开始](../README.md) · [查看算法与实机测试计划](design.md)
+[构建与使用](../README.md) · [算法设计](design.md) · [完整测量输出](results-v03.txt) · [v0.2 历史记录](https://github.com/clolckliang/PolarisFlow/blob/7a1730c941941429584d9e1d42c3e18ec546985c/docs/validation.md)
 
-三项验证回答不同问题。先确定程序按时序输出正确数量的帧，再判断两个后端的结果是否一致，最后把生成帧与留出的真实帧比较。前两项通过也可能出现画质回退。
+## 1. 只在留出帧评分
 
-## 1. 检查时序和后端
+下表为亮度 PSNR，单位 dB，越高越好。固定 320×180 逐行 NV12。旧版用 reference，线性混合用 blend，默认模式为 balanced。pyramid 的原分辨率位移上限为 16，其他 PolarisFlow 模式为 4。因此表内比较的是不同配置的最终效果，未控制搜索范围或算力相等。MVU 列固定用 MVUtensils 10 的 8×8 块、重叠 4、pel=2、AnalyseMany radius=1、FlowFPS extramask=True 和 blend=True。该 radius 指时间范围。
 
-按 README 构建并运行 CTest。可用 `ctest --test-dir build-vk -C Release -N` 查看注册的测试。若找不到 Python 3，CMake 会跳过 `cli`。
+| 样片与帧率 | 留出帧 | 旧版 | 线性混合 | balanced | overlap | dense | pyramid | MVU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| testsrc2 30→60 | 30 | 29.831 | 31.001 | 30.902 | 30.705 | 30.711 | 30.906 | 31.232 |
+| testsrc2 24→60 | 48 | 30.973 | 30.951 | 31.690 | 31.586 | 31.588 | 31.661 | 31.199 |
+| Big Buck Bunny 12.5→25 | 30 | 33.193 | 31.986 | 33.349 | 33.464 | 33.297 | 35.346 | 34.689 |
+| bikes 12.5→25 | 30 | 26.777 | 26.577 | 26.937 | 26.948 | 26.944 | 27.615 | 28.354 |
 
-| 测试 | 覆盖范围 |
-| --- | --- |
-| `core` | 分数帧率、平移的方向与中点、切镜边界、UV 顺序、异常输入、部分块和平坦区域 |
-| `cli` | 输出长度、片尾保持、拒绝截断文件和覆盖已有文件 |
-| `gpu-parity` | 比较 CPU 与 Vulkan 的位移、SAD 及中间帧。要求两个 Vulkan 相关 CMake 选项都开启 |
+- 默认模式在四组样片上都超过旧版。重叠搜索没有稳定收益。pyramid 在动画片段上提高明显，在 bikes 上仍落后于 MVU 约 0.74 dB。30→60 合成片上，默认模式的亮度略低于线性混合，但 UV 更高。分数无法概括局部重影、时间稳定性和影片观感。
+- 30→60 和 12.5→25 取前 61 帧中 31 个偶数位置作为输入。24→60 从 121 帧 120p 参考序列每 5 帧抽一次作为输入，每 2 帧抽一次作为 60p 目标。排除 13 个与原始时刻重合的位置。各组均排除末尾额外保持帧。
+- 检查重合位置的 Y、U、V 完整内容。将其余位置统一累计平方误差，按峰值 255 分别计算 Y 和交错 UV 的 PSNR。两段视频通过等比例缩放后居中补边，评分包含补边。不要跨样片比较绝对值。样片也参与过开发调试，独立电影长片验证仍待进行。
 
-下列结果来自代码提交 [bd08f33](https://github.com/clolckliang/PolarisFlow/commit/bd08f33e600fa433a10fadbda9ff95a25c96825a)，环境为 Linux x86-64、GCC 14.2、Release、FFmpeg 7.1.6、Mesa lavapipe（设备名 llvmpipe，LLVM 19.1.7）。这是软件 Vulkan 验证，不能据此估计 RX 590 的帧耗时。
+## 2. 复现
 
-README 中的 320×180、24 → 60 fps 示例使用半径 4。输入 24 帧，输出 60 帧，切镜数为 0。CPU 与 Vulkan 输出相同。若 FFmpeg 构建或测试源不同，先比较输入哈希，再比较同一环境中的两种输出。
-
-| 文件 | SHA-256 |
-| --- | --- |
-| 输入 | `7d464d7b24aa4495e39b4734675715574b35e55d1a8c39ed19a20079da2a7163` |
-| 两种输出 | `21babf02d935028abed367320f4ab3e87c0f9cb49951a6c1b92851cc0eaa3a86` |
-
-## 2. 留出奇数帧，单独衡量插帧画质
-
-用 FFmpeg 的 testsrc2 生成 61 帧 60p 画面，编号 0 到 60。只将 31 张偶数帧交给转换器，按 30 → 60 fps 重建。程序按输入时长输出 62 帧，其中第 61 号是片尾保持帧。检查所有偶数帧是否原样保留，画质评分只使用 1、3、…、59 这 30 个位置。
-
-先累计所有待测像素的平方误差，再按 8-bit 峰值 255 计算 Y 平面 PSNR。色度、局部重影和时间稳定性仍需单独检查。
-
-| 方法 | Y-PSNR，越高越好 |
-| --- | ---: |
-| 保持前帧 | 28.71 dB |
-| 前后帧逐像素平均，半整数向上取整 | 31.00 dB |
-| PolarisFlow，CPU，半径 4 | 29.83 dB |
-
-本例中 PolarisFlow 比直接平均低 1.17 dB。优先检查运动边缘、遮挡和低纹理区域的错误匹配。一段合成样片只能提供回归基线，不能判断电影观感或与 Bluesky FRC 的优劣。
-
-本次 61 帧源数据的 SHA-256 为 `760cca3c52c2f32c6eb731b12e062c64eeb95b2264edb9080b0702b426c18caa`。
-
-### 复现方法
-
-将下方代码保存为已创建的构建目录中的 `build/check_quality.py`，使用 Python 3.8 以上版本和 PATH 中的 FFmpeg。脚本在临时目录生成测试文件，不需要下载片源。运行时保留 Python 的断言检查。
-
-```powershell
-python build/check_quality.py build/Release/pf-convert.exe
-```
-
-```sh
-python3 build/check_quality.py build/pf-convert
-```
-
-```python
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import hashlib
-import math
-import subprocess
-import sys
-
-exe = Path(sys.argv[1]).resolve()
-pixels = 320 * 180
-size = pixels * 3 // 2
-raw = subprocess.check_output([
-    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60",
-    "-frames:v", "61", "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"
-])
-assert len(raw) == 61 * size
-print("source", hashlib.sha256(raw).hexdigest())
-frames = [raw[i:i + size] for i in range(0, len(raw), size)]
-with TemporaryDirectory() as folder:
-    src, dst = (Path(folder) / name for name in ("in.nv12", "out.nv12"))
-    src.write_bytes(b"".join(frames[::2]))
-    subprocess.run([str(exe), "320", "180", "30", "60", str(src), str(dst), "4"], check=True)
-    out = dst.read_bytes()
-
-assert len(out) == 62 * size
-assert all(out[i*size:(i+1)*size] == frames[i] for i in range(0, 61, 2))
-assert out[-size:] == frames[-1]
-sse = dict(hold=0, average=0, polaris=0)
-for i in range(1, 60, 2):
-    left, ref, right = (frames[j][:pixels] for j in (i-1, i, i+1))
-    pred = out[i*size:i*size + pixels]
-    for a, y, b, p in zip(left, ref, right, pred):
-        sse["hold"] += (a-y)**2
-        sse["average"] += ((a+b+1)//2-y)**2
-        sse["polaris"] += (p-y)**2
-for name, error in sse.items():
-    score = 10*math.log10(255**2 * 30 * pixels / error) if error else math.inf
-    print(f"{name:8} {score:.2f} dB")
-```
-
-## 3. RX 590 实机记录
-
-每次只改变一个变量，如搜索半径、匹配器或同步方式。使用同一份输入、帧率和输出环境。先记下 `pf-probe` 的结果与 Vulkan 实际选中的设备，再记录下面的字段。还未实现的阶段填“未测”。
-
-| 记录项 | 需要的信息 |
-| --- | --- |
-| 环境 | 提交号、构建类型、Windows 版本、GPU、驱动、显示刷新率 |
-| 素材 | 输入哈希、尺寸、帧率、位深、场景、总帧数 |
-| 配置 | 后端、半径、预热帧数、计时样本数 |
-| 正确性 | 输入输出帧数、切镜位置、首个差异帧或一致性哈希 |
-| 画质 | 留出帧 Y-PSNR、最差帧编号、边缘重影或撕裂的时间点 |
-| 性能 | 每对输入帧的运动搜索时间、每个输出帧的合成时间、传输与等待时间，分别记 P50/P95/P99 |
-| 播放 | 接入播放器后记录丢帧、音画偏移、跳转恢复、字幕和呈现时间 |
-
-例如 24 → 60 fps 每秒约有 24 个源帧间隔、60 个输出时刻。不要把一次双向搜索的耗时按每个输出帧重复相加。显示间隔约为 16.67 ms，实际能否连续呈现还取决于解码、队列及渲染器。
-
-## 4. 用 MVUtensils 作离线对照
-
-[MVUtensils](https://github.com/myrsloik/mvutensils) 是 VapourSynth 的运动估计与补偿插件。这里通过 Python 单独调用，PolarisFlow 的播放器和离线核心都不依赖该插件。参考[上游实现](https://github.com/myrsloik/mvutensils/tree/858d6c9909fc5f6c1c53ffb7189e7ffaf177032a)，工程声明 GPL-2.0-or-later。本次测量使用发布的 Python 包。准备好 FFmpeg、CPU 转换器，在独立 Python 环境运行。
+在 Linux x86-64、GCC 14.2 Release、FFmpeg 7.1.6、Python 3.12 上执行。准备好 README 中的 Vulkan 构建。以下可选依赖只服务离线评估。scikit-video 包只提供本地样片，未在仓库内分发视频。
 
 ```sh
 python -m pip install numpy==2.3.5 vapoursynth==82 vapoursynth-mvutensils==10
-python tools/compare_mvu.py build/pf-convert
+python -m pip install --no-deps --target build-samples sk-video==1.1.10
+python tools/compare_mvu.py build-vk/pf-convert --vulkan --samples build-samples/skvideo/datasets/data
 ```
 
-Windows 的转换器参数可换成 `build/Release/pf-convert.exe`。测试环境为 Linux x86-64、Python 3.12。输入 SHA-256 为 `760cca3c52c2f32c6eb731b12e062c64eeb95b2264edb9080b0702b426c18caa`。使用第 2 节的同一批 30 张留出帧。将 NV12 原样拆成 YUV420P8 三平面，验证各方法保留的原帧。MVUtensils 使用 8×8 块、AnalyseMany 的 radius=1 和 FlowFPS 的 blend=True。radius 指时间范围，PolarisFlow 的 4 指空间搜索半径。
+Windows 使用 build-vk/Release/pf-convert.exe。仅比较 CPU 时去掉 --vulkan。去掉 --samples 和后面的目录仅运行两组合成样片。加 --no-mvu 可跳过 VapourSynth，仍需 NumPy 和 FFmpeg。先核对 [输入哈希](results-v03.txt)。同一构建下，--vulkan 会逐字节检查所有支持 GPU 的模式，任一帧不同即失败。
 
-| 方法 | Y-PSNR |
-| --- | ---: |
-| 前帧保持 | 28.71 dB |
-| PolarisFlow CPU | 29.83 dB |
-| 两帧平均 | 31.00 dB |
-| MVU 整像素、无重叠 | 30.80 dB |
-| MVU 整像素、重叠 4 | 31.05 dB |
-| MVU 半像素、无重叠 | 31.09 dB |
-| MVU 半像素、重叠 4 | 31.23 dB |
-| 同上，仅关闭 extramask | 31.22 dB |
+## 3. 回归与后端
 
-这组对照只改变 MVUtensils 内部的 pel、overlap 和 extramask。半像素与重叠合计提高 0.43 dB，无法解释两个实现之间的全部差距。下一组实验在 PolarisFlow 上单独加入半像素细化，固定同一输入和计时方法，再比较重叠块。还需要实拍平移、快速遮挡、细线、硬切和 24 → 60 的非中点相位。单段合成样片的分数不能预测电影观感或 RX 590 帧耗时。
+- 默认 CPU 构建通过 core、benchmark-smoke、cli。启用 PF_VULKAN、PF_GPU_TESTS 和 PF_MPCVR 后另外通过 gpu-parity、edition-timing、edition-overlay。Windows 专属 adapter-com 未在本环境运行。两段着色器均通过 spirv-val。CPU 的 ASan 和 UBSan 测试通过。运行环境不支持 LeakSanitizer，已关闭泄漏扫描。
+- 覆盖分数调度、正负半像素、12 像素平移、不可整除的边缘、极小帧、随机色度、零半径、切镜和端点保护、跨尺寸复用、旧参数报错和文件保护。
+- 软件 Vulkan 使用 Mesa lavapipe，设备名 llvmpipe (LLVM 19.1.7, 256 bits)。上述四组评估通过 CPU 与软件 Vulkan 全帧对照。另用 FFmpeg testsrc2 1920×1080 24p 的前 3 帧转换到 60p，输出 8 帧，两种主模式分别与 CPU 完全一致。
+
+| 1080p 文件 | SHA-256 |
+| --- | --- |
+| 输入 | `5c303302069e9c843512eec34d2b84128cf170291467c93c0e97f5224ae30055` |
+| balanced | `780deb21758788db0a2e5f94aa71a9e362ed33b2984212645866821643874031` |
+| pyramid | `d47dfd544efec2daaaf2b2988d7238328b3009288b5a1a51c25fa01a283c1cab` |
+
+## 4. RX 590 记录方法
+
+用 pf-tests --vulkan 验证硬件结果，再用 pf-bench --vulkan 跑 1080p 合成平移。记录设备名、Windows 版本、驱动、刷新率和提交号。程序在预热两个源间隔后，分别测量 48 次帧对准备、96 次非原帧合成和 48 个完整源间隔。P95 使用最近秩。P99 在小样本下接近或等于最大观测值。
+
+interval 覆盖一次帧对准备和本间隔所需的生成帧。above_41.67_ms 是计算时间超过 1/24 秒的次数。该计数不等于播放器丢帧。实际播放还需记录 16.67 ms 显示节奏、4K 缩放、解码、传输、字幕、音画偏移、跳转恢复和掉帧数。目前没有 RX 590 实测数据。

@@ -1,40 +1,89 @@
 #version 450
-// Each workgroup evaluates one 8x8 block. One lane per source pixel.
+// Both directions read the same packed luma pair. Each lane tries a different offset.
 layout(local_size_x=64) in;
 layout(set=0, binding=0, std430) buffer Storage { uint data[]; };
-layout(push_constant) uniform Params { int width, height, radius; };
-shared uint cost[64];
+layout(push_constant) uniform Params { int width, height, radius, stride, pel; };
+shared int source[64];
+shared int tile[40*40]; // maximum 8 + 2*16, populated only over the valid search area
+shared uvec2 keys[64];
 
-void main() {
-    int lane=int(gl_LocalInvocationIndex);
-    ivec2 origin=ivec2(gl_WorkGroupID.xy)*8;
-    ivec2 extent=min(ivec2(8),ivec2(width,height)-origin);
-    ivec2 local=ivec2(lane%8,lane/8);
-    ivec2 p=origin+local;
-    int src=p.y*width+p.x;
-    int n=width*height;
-    bool valid=all(lessThan(local,extent));
-    uint a=valid ? data[src] : 0u;
-    uint best=0xffffffffu;
-    ivec2 mv=ivec2(0);
-    for(int y=max(-radius,-origin.y);y<=min(radius,height-origin.y-extent.y);++y)
-    for(int x=max(-radius,-origin.x);x<=min(radius,width-origin.x-extent.x);++x) {
-        cost[lane]=valid ? uint(abs(int(a)-int(data[n+src+y*width+x]))) : 0u;
-        barrier();
-        for (int count=32;count>0;count/=2) {
-            if(lane<count) cost[lane]+=cost[lane+count];
-            barrier();
-        }
-        if(lane==0 && (cost[0]<best || (cost[0]==best && x*x+y*y<mv.x*mv.x+mv.y*mv.y))) {
-            best=cost[0];
-            mv=ivec2(x,y);
-        }
+int pixel(int offset, ivec2 p) {
+    int pos=offset+p.y*width+p.x;
+    return int((data[pos>>2] >> (8*(pos&3))) & 255u);
+}
+// Secondary key sorts by squared length, then signed dy and dx, regardless of lane order.
+uvec2 key(int sad, ivec2 v) {
+    return uvec2(sad, ((v.x*v.x+v.y*v.y)<<14) | ((v.y+32)<<7) | (v.x+32));
+}
+ivec2 vectorOf(uvec2 k) {
+    return ivec2(k.y&127u,(k.y>>7)&127u)-32;
+}
+uvec2 better(uvec2 a, uvec2 b) {
+    return (a.x<b.x || (a.x==b.x && a.y<b.y)) ? a : b;
+}
+void reduce(int lane, uvec2 value, int activeCount) {
+    keys[lane]=value;
+    barrier();
+    for (int n=activeCount/2;n>0;n/=2) {
+        if(lane<n) keys[lane]=better(keys[lane],keys[lane+n]);
         barrier();
     }
+}
+void main() {
+    int lane=int(gl_LocalInvocationIndex);
+    int direction=int(gl_WorkGroupID.z);
+    int n=width*height;
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*stride;
+    ivec2 size=ivec2(width,height);
+    ivec2 extent=min(ivec2(8),size-origin);
+    ivec2 lo=max(ivec2(-radius),-origin), hi=min(ivec2(radius),size-origin-extent);
+    ivec2 span=hi-lo+1, dims=span+extent-1;
+    ivec2 p=ivec2(lane%8,lane/8);
+    source[lane]=all(lessThan(p,extent)) ? pixel(direction*n,origin+p) : 0;
+    for(int i=lane;i<dims.x*dims.y;i+=64)
+        tile[i]=pixel((1-direction)*n,origin+lo+ivec2(i%dims.x,i/dims.x));
+    barrier();
+
+    uvec2 best=uvec2(0xffffffffu);
+    for(int i=lane;i<span.x*span.y;i+=64) {
+        ivec2 q=ivec2(i%span.x,i/span.x);
+        int sad=0;
+        for(int y=0;y<extent.y;++y)
+            for(int x=0;x<extent.x;++x)
+                sad+=abs(source[y*8+x]-tile[(q.y+y)*dims.x+q.x+x]);
+        best=better(best,key(sad,(lo+q)*pel));
+    }
+    reduce(lane,best,64);
+    uvec2 center=keys[0];
+    barrier();
+    if(pel==2) {
+        // Include the center even for a perfect integer match (mirrors the CPU early exit).
+        uvec2 refined=lane==4 ? center : uvec2(0xffffffffu);
+        // Also refine around zero to recover small pans on repetitive texture.
+        ivec2 seed=lane<9 ? vectorOf(center) : ivec2(0);
+        ivec2 v=seed+ivec2(lane%3,(lane%9)/3)-1;
+        if((lane<9 || (lane<18 && any(notEqual(vectorOf(center),ivec2(0))))) &&
+           lane%9!=4 && center.x!=0u && all(greaterThanEqual(v,2*lo)) && all(lessThanEqual(v,2*hi))) {
+            ivec2 pos=v-2*lo;
+            ivec2 base=pos/2;
+            int fx=pos.x&1, fy=(pos.y&1)*dims.x;
+            int sad=0;
+            for(int y=0;y<extent.y;++y)
+                for(int x=0;x<extent.x;++x) {
+                    int k=(base.y+y)*dims.x+base.x+x;
+                    int value=(tile[k]+tile[k+fx]+tile[k+fy]+tile[k+fy+fx]+2)/4;
+                    sad+=abs(source[y*8+x]-value);
+                }
+            refined=key(sad,v);
+        }
+        reduce(lane,refined,32);
+    }
     if(lane==0) {
-        int outPos=2*n+3*int(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x);
-        data[outPos]=uint(mv.x);
-        data[outPos+1]=uint(mv.y);
-        data[outPos+2]=best;
+        ivec2 v=vectorOf(keys[0]);
+        int index=int((gl_WorkGroupID.z*gl_NumWorkGroups.y+gl_WorkGroupID.y)*gl_NumWorkGroups.x+gl_WorkGroupID.x);
+        int dst=n/2+3*index;
+        data[dst]=uint(v.x);
+        data[dst+1]=uint(v.y);
+        data[dst+2]=keys[0].x;
     }
 }

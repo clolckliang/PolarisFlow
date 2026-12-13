@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer Storage { uint data[]; };
+layout(push_constant) uniform Params { int width,height,phase,stride,count; };
+struct Projected { int x,y,weight; };
+int words() { return (width*height*3/2+3)/4; }
+int clipByte(int src, int k) {
+    return int((data[src*words()+k/4] >> ((k%4)*8)) & 255u);
+}
+Projected loadCell(int index) {
+    int k=2*words()+index*3;
+    return Projected(int(data[k]),int(data[k+1]),int(data[k+2]));
+}
+#include "warp.inc"
+void main() {
+    int i=int(gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*64u);
+    if(i>=words()) return;
+    uint value=0;
+    for(int c=0;c<4;++c)
+        if(4*i+c<width*height*3/2) value |= uint(warpByte(4*i+c)) << (8*c);
+    data[2*words()+3*count+i]=value;
+}

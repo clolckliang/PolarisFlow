@@ -1,5 +1,6 @@
-"""Reproduce docs/validation.md with an optional VapourSynth MVUtensils reference."""
+"""Evaluate only held-out times. Optional MVUtensils and Vulkan checks, no player needed."""
 import argparse
+from fractions import Fraction
 import hashlib
 import math
 from pathlib import Path
@@ -7,83 +8,116 @@ import subprocess
 import tempfile
 
 import numpy as np
-import vapoursynth as vs
 
 
-def video(frames):
+def reference(frames, source, target, pel, overlap, extra):
+    import vapoursynth as vs
+
     core = vs.core
-    base = core.std.BlankClip(width=320, height=180, format=vs.YUV420P8,
-                              length=len(frames), fpsnum=30, fpsden=1)
+    clip = core.std.BlankClip(width=320, height=180, format=vs.YUV420P8,
+                              length=len(frames), fpsnum=source.numerator, fpsden=source.denominator)
 
     def fill(n, f):
         dst = f.copy()
-        dst_y = frames[n, :180]
-        np.copyto(np.asarray(dst[0]), dst_y)
+        np.copyto(np.asarray(dst[0]), frames[n, :180])
         for plane in (1, 2):
-            np.copyto(np.asarray(dst[plane]), frames[n, 180:, plane-1::2])
+            np.copyto(np.asarray(dst[plane]), frames[n, 180:, plane - 1::2])
         return dst
 
-    return core.std.ModifyFrame(base, clips=base, selector=fill)
-
-
-def interpolate(frames, pel, overlap, extra):
-    core = vs.core
-    clip = video(frames)
+    clip = core.std.ModifyFrame(clip, clips=clip, selector=fill)
     pyramid = core.mvu.Super(clip, blksize=8, overlap=overlap, pel=pel)
     vectors = core.mvu.AnalyseMany(pyramid, radius=1)
-    out = core.mvu.FlowFPS(clip, pyramid, vectors, num=60, den=1,
-                           extramask=extra, blend=True)
-    if (out.num_frames, out.fps_num, out.fps_den) != (62, 60, 1):
+    out = core.mvu.FlowFPS(clip, pyramid, vectors, num=target, den=1, extramask=extra, blend=True)
+    if out.num_frames < 61 or (out.fps_num, out.fps_den) != (target, 1):
         raise RuntimeError("Unexpected MVUtensils output timing")
-    odd = []
+    result = np.empty((61, 270, 320), dtype=np.uint8)
     for i in range(61):
         with out.get_frame(i) as frame:
-            y = np.asarray(frame[0])
-            if i % 2:
-                odd.append(y.copy())
-            else:
-                for plane in range(3):
-                    src = frames[i//2]
-                    expected = src[:180] if plane == 0 else src[180:, plane-1::2]
-                    if not np.array_equal(np.asarray(frame[plane]), expected):
-                        raise RuntimeError(f"Frame {i} plane {plane} changed")
-    return np.stack(odd)
+            result[i, :180] = np.asarray(frame[0])
+            for plane in (1, 2):
+                result[i, 180:, plane - 1::2] = np.asarray(frame[plane])
+    return result
+
+
+def psnr(pred, truth):
+    mse = np.mean((truth.astype(np.float64) - pred)**2)
+    return 10 * math.log10(255**2 / mse) if mse else math.inf
+
+
+def evaluate(args, name, inputs, source, target, truth):
+    # Output 60 is the final original. No tail padding contributes to the score.
+    ratio = Fraction(target) / source
+    held = np.arange(61) % ratio.numerator != 0
+    print(f"\n{name} {source}->{target} held={held.sum()}")
+    print("truth", hashlib.sha256(truth.tobytes()).hexdigest())
+    print("input", hashlib.sha256(inputs.tobytes()).hexdigest())
+
+    def report(label, frames):
+        if not np.array_equal(frames[:61][~held], truth[~held]):
+            raise RuntimeError(f"{label} changed an original frame")
+        test = frames[:61][held]
+        ref = truth[held]
+        y = psnr(test[:, :180], ref[:, :180])
+        uv = psnr(test[:, 180:], ref[:, 180:])
+        print(f"{label:24} Y={y:.3f} UV={uv:.3f}")
+
+    report("hold", inputs[np.arange(61) * ratio.denominator // ratio.numerator])
+    with tempfile.TemporaryDirectory() as root:
+        src = Path(root) / "in.nv12"
+        src.write_bytes(inputs.tobytes())
+        for mode in ("reference", "blend", "balanced", "overlap", "dense", "pyramid"):
+            def convert(vk):
+                dst = Path(root) / f"{mode}-{vk}.nv12"
+                cmd = [str(args.converter.resolve()), "320", "180", str(source), str(target),
+                       str(src), str(dst), "16" if mode == "pyramid" else "4", "--mode=" + mode]
+                if vk:
+                    cmd.append("--vulkan")
+                subprocess.run(cmd, check=True)
+                n = math.ceil(len(inputs) * ratio)
+                data = np.fromfile(dst, dtype=np.uint8).reshape(n, 270, 320)
+                if not np.all(data[60:] == inputs[-1]):
+                    raise RuntimeError("Tail mismatch")
+                return data
+
+            frames = convert(False)
+            if args.vulkan and mode != "blend" and not np.array_equal(frames, convert(True)):
+                raise RuntimeError(f"{name} {mode} CPU / Vulkan mismatch")
+            report(mode, frames)
+
+    if not args.no_mvu:
+        for pel, overlap, extra in ((1, 0, True), (1, 4, True), (2, 0, True),
+                                    (2, 4, True), (2, 4, False)):
+            report(f"MVU {pel}/{overlap} extra={extra}",
+                   reference(inputs, source, target, pel, overlap, extra))
+
+
+def read(options, count):
+    raw = subprocess.check_output(["ffmpeg", "-v", "error", *options,
+                                   "-frames:v", str(count), "-pix_fmt", "nv12",
+                                   "-f", "rawvideo", "pipe:1"])
+    return np.frombuffer(raw, dtype=np.uint8).reshape(count, 270, 320)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("converter", type=Path)
+    parser.add_argument("--vulkan", action="store_true", help="also require byte parity")
+    parser.add_argument("--no-mvu", action="store_true", help="skip VapourSynth")
+    parser.add_argument("--samples", type=Path, help="scikit-video datasets/data directory")
     args = parser.parse_args()
-    raw = subprocess.check_output([
-        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60",
-        "-frames:v", "61", "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"
-    ])
-    print("source", hashlib.sha256(raw).hexdigest())
-    print("VS", vs.__version__, "MVUtensils", vs.core.mvu.version)
-    frames = np.frombuffer(raw, dtype=np.uint8).reshape(61, 270, 320)
-    with tempfile.TemporaryDirectory() as root:
-        src, dst = Path(root)/"in.nv12", Path(root)/"out.nv12"
-        src.write_bytes(frames[::2].tobytes())
-        subprocess.run([str(args.converter.resolve()), "320", "180", "30", "60",
-                        str(src), str(dst), "4"], check=True)
-        pf = np.fromfile(dst, dtype=np.uint8).reshape(62, 270, 320)
-    if not np.array_equal(pf[::2], frames[::2]) or not np.array_equal(pf[-1], frames[-1]):
-        raise RuntimeError("PolarisFlow source or tail mismatch")
-    ref = frames[1::2, :180].astype(np.float64)
-
-    def report(name, predicted):
-        mse = np.mean((ref - predicted)**2)
-        score = 10*math.log10(255**2/mse) if mse else math.inf
-        print(f"{name:24} {score:.2f} dB")
-
-    a = frames[:-1:2, :180].astype(np.int32)
-    report("hold", a)
-    report("average", (a + frames[2::2, :180] + 1)//2)
-    report("PolarisFlow CPU", pf[1:60:2, :180])
-    for pel in (1, 2):
-        for overlap in (0, 4):
-            report(f"MVU pel={pel} overlap={overlap}", interpolate(frames[::2], pel, overlap, True))
-    report("MVU 2/4 extramask=False", interpolate(frames[::2], 2, 4, False))
+    if not args.no_mvu:
+        import vapoursynth as vs
+        print("VS", vs.__version__, "MVUtensils", vs.core.mvu.version)
+    for fps in (60, 120):
+        frames = read(["-f", "lavfi", "-i", f"testsrc2=size=320x180:rate={fps}"], fps + 1)
+        source = 30 if fps == 60 else 24
+        evaluate(args, "testsrc2", frames[::fps // source], source, 60, frames[::fps // 60])
+    if args.samples:
+        scale = ("scale=320:180:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                 "pad=320:180:(ow-iw)/2:(oh-ih)/2")
+        for clip in ("bigbuckbunny", "bikes"):
+            frames = read(["-i", str(args.samples / (clip + ".mp4")), "-vf", scale], 61)
+            evaluate(args, clip, frames[::2], Fraction(25, 2), 25, frames)
 
 
 if __name__ == "__main__":
