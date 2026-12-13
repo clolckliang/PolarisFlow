@@ -270,6 +270,27 @@ M5 的验收口径是 bikes ≥ 27.9 dB（与 MVU 差距 < 0.5），同时四组
 
 保留的实验开关（默认关闭）：`POLARISFLOW_EXP_HIER`/`_LIMIT`/`_SCALES`/`_CRADIUS`、`POLARISFLOW_EXP_WINDOW`、`POLARISFLOW_FRC_MVU*`。真正要继续缩小差距，需要把 MVU 的一致性代价/预测器搬进 Vulkan 着色器（mvu-06 已有单次提交多尺度与 GPU merge 基础设施），或引入 M6 门控网络；两者都不是本轮可安全默认的改动。
 
+### 5.9 M4 实时化余量结论
+
+1080p、`FRC_RADIUS=4`、`EXP_HIER=1`、`LIMIT=16`、仅 1/2 层：
+
+| 阶段 | p50 / p95 |
+| --- | ---: |
+| pair | 17.3 / 22.9 ms |
+| synthesis | 7.9 / 8.8 ms |
+| interval | 33.5 / 38.9 ms |
+| 超 41.67 ms | 0 / 48 |
+
+分段计时：project ≈3.2 ms、warp ≈4.5 ms（cells 上传约 0.4 MB、输出回读约 3 MB、一次 fence）。绝对预算 41.67 ms 达标，20% 余量目标 33.3 ms 未达。
+
+低风险优化都已试过：
+
+- project 双向融合（一次遍历同时处理正反向）后 project 仍 3.1～3.3 ms，无收益，回退；
+- 粗层网格 stride 4→8 使 BBB/bikes 掉到 33.368/26.941，质量不可接受，回退（§5.5）；
+- synthesis 的环境变量读取已从每块移到每次调用（1080p 单次 project 140 ms → 3 ms，§7.9）。
+
+结论：在当前“每相位一次 submit + 同步回读”的架构下，余量只能靠异步流水或 M3 零拷贝，不再做微调。
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。
