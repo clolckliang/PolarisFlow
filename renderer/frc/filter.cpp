@@ -4,12 +4,16 @@
 #include "frc/pipeline.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
+#ifdef PF_VULKAN
+#include "polaris/vulkan.hpp"
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string>
 #include <strsafe.h>
 
 namespace {
@@ -274,7 +278,9 @@ class Filter final : public IBaseFilter {
     IReferenceClock *clock_ = nullptr;
     InputPin *input_ = nullptr;
     OutputPin *output_ = nullptr;
-    CpuMatcher matcher_;
+    CpuMatcher cpu_;
+    std::unique_ptr<Matcher> matcher_;
+    std::string backend_ = "cpu";
     Format format_;
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
@@ -574,6 +580,23 @@ Filter::Filter() {
     size_t needed = 0;
     if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC") == 0 && flag[0] == '1')
         enabled_ = true;
+    bool wantGpu = true;
+    if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC_GPU") == 0 && flag[0] == '0')
+        wantGpu = false;
+    matcher_ = std::make_unique<CpuMatcher>();
+#ifdef PF_VULKAN
+    if (wantGpu) {
+        try {
+            matcher_ = make_vulkan();
+            backend_ = "vulkan";
+        } catch (const std::exception &error) {
+            backend_ = std::string("cpu (") + error.what() + ")";
+        }
+    }
+#else
+    if (wantGpu)
+        backend_ = "cpu (no PF_VULKAN)";
+#endif
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
     if (!input_ || !output_)
@@ -621,7 +644,7 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
         target_ = Rate{source_.num * 2, 1};
     try {
         pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_, Mode::Balanced,
-                                                    4, matcher_);
+                                                    4, *matcher_);
         pipeline_->setPassthrough(!enabled_);
     } catch (...) {
         return E_FAIL;

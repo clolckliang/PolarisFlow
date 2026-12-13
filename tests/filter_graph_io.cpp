@@ -638,6 +638,7 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter) {
 
 void passthroughGraph() {
     _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
     const auto recorder = runGraph(5, true, false);
     require(recorder.records.size() == 5, "passthrough forwards every frame");
     for (std::size_t i = 0; i < recorder.records.size(); ++i) {
@@ -649,6 +650,7 @@ void passthroughGraph() {
 
 void interpolationGraph() {
     _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
     const auto recorder = runGraph(24, false, false);
     require(recorder.records.size() == 60, "24 -> 60 emits 60 frames through the graph");
     require(recorder.records.front().start == 0, "first output starts at zero");
@@ -658,10 +660,23 @@ void interpolationGraph() {
     }
     require(recorder.eos, "end of stream reaches the sink");
     require(recorder.records.front().data == frame(0), "first output is the source frame");
+
+    // The GPU backend must produce the same frames as the CPU reference.
+    _putenv_s("POLARISFLOW_FRC_GPU", "1");
+    const auto accelerated = runGraph(24, false, false);
+    require(accelerated.records.size() == recorder.records.size(),
+            "accelerated backend keeps the frame count");
+    for (std::size_t i = 0; i < recorder.records.size(); ++i) {
+        require(accelerated.records[i].start == recorder.records[i].start,
+                "accelerated backend keeps the timestamps");
+        require(accelerated.records[i].data == recorder.records[i].data,
+                "accelerated backend matches the CPU frames");
+    }
 }
 
 void flushGraph() {
     _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
     const auto recorder = runGraph(3, false, true);
     require(recorder.records.size() == 8, "flush restarts the cadence");
     require(recorder.records.front().start == 0, "timestamps restart after flush");
@@ -675,6 +690,7 @@ int main() {
     flushGraph();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_FRC_GPU", "");
     std::puts("pass");
     return 0;
 }

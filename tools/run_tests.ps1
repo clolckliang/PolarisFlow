@@ -101,7 +101,9 @@ try {
 
         if ($Filter) {
             Write-Host "`n== 构建 DirectShow 插帧滤镜 =="
-            & $cmake -S . -B build-frc -G $generator -A x64 -DPF_FRC=ON
+            $gpu = '-DPF_VULKAN=OFF'
+            if ($sdk) { $gpu = '-DPF_VULKAN=ON' }
+            & $cmake -S . -B build-frc -G $generator -A x64 -DPF_FRC=ON $gpu
             & $cmake --build build-frc --config Release --parallel
             if ($LASTEXITCODE -ne 0) { throw '滤镜构建失败' }
         }
