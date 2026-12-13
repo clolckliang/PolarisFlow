@@ -4,7 +4,7 @@
 
 ## 仓库许可状态
 
-- 仓库根目录**尚无 `LICENSE` 文件**，目前是私有项目（GitHub `clolckliang/PolarisFlow`），未声明开源许可证。对外开源或分发二进制前，需由项目所有者选择并添加许可证。
+- 仓库根目录**尚无 `LICENSE` 文件**，目前是私有项目（GitHub `clolckliang/PolarisFlow`），未声明开源许可证。对外开源或分发二进制前，需由项目所有者选择并添加许可证。GPL 声明与再分发要求见根目录 [NOTICE.md](../NOTICE.md)。
 - 自有代码范围：`src/`、`include/`、`apps/`、`shaders/`、`renderer/frc/`、`tests/`、`tools/`（不含子模块与生成物）。
 
 ## 二进制与运行时依赖
@@ -17,7 +17,7 @@
 | DirectShow / Windows SDK 头 | FRC 滤镜、渲染器 | Microsoft SDK 条款 | 否（构建期） |
 | Vulkan-Headers | `pf-convert`/`pf-bench`/渲染器 | Apache-2.0（头文件） | 否（构建期）；运行期使用系统 Vulkan loader/驱动 |
 
-**GPL 边界**：`PolarisFlowFRC.ax` 只包含自有代码与系统头文件（`renderer/frc/` 不引用 `AutoCadence.h`）；`PolarisFlowRenderer.ax` 通过 `cadence.hpp`/`host.cpp` 链接 MPC-VR-Edition 的 GPL 头文件，二进制分发时需满足 GPL（随附许可证文本并说明源码获取方式）。
+**GPL 边界**：`PolarisFlowFRC.ax` 只包含自有代码与系统头文件（`renderer/frc/` 不引用 `AutoCadence.h`）；`PolarisFlowRenderer.ax` 通过 `cadence.hpp`/`host.cpp` 链接 MPC-VR-Edition 的 GPL 头文件，二进制分发时需满足 GPL。发布包必须同时包含 [NOTICE.md](../NOTICE.md) 与 [GPL-3.0 全文](../third_party/mpc-vr-GPL-3.0.md)，并说明源码获取方式。
 
 ## 开发/测试工具（不随二进制分发）
 

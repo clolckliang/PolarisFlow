@@ -1,6 +1,6 @@
-# v0.4 开发计划（草案）
+# v0.4 开发计划（历史归档）
 
-近期待办。长期路线（终态、M2–M8、决策门）见 [端到端路线图](roadmap.md)。
+下文保留当时的性能基线与方案取舍。当前状态见 [路线图](roadmap.md)，开发执行 [任务清单](deepseek-tasks.md)。
 
 基于 commit `363fef7` 的环境基线：[Windows 环境](environment.md) · [画质记录](validation.md) · [设计取舍](design.md)。
 

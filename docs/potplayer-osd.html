@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PolarisFlow · PotPlayer 浮层样稿</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101216;color:#edf2f8;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif}main{max-width:1480px;margin:auto;padding:20px 3vw}
+header,footer,nav,.row,.brand,.rate,.mode{display:flex;align-items:center;gap:10px}header,footer{justify-content:space-between;flex-wrap:wrap}header{margin-bottom:16px}h1{font-size:17px;margin:0;font-weight:600}nav{flex-wrap:wrap;gap:5px}button,label,select{font:inherit;color:#cdd6df;border:1px solid #383f49;background:#1b2027;padding:7px 13px;border-radius:7px;cursor:pointer}button:hover,label:hover,select:hover{border-color:#7b93a8}button[aria-pressed=true]{color:#76f2d5;border-color:#37665e;background:#173732}
+section{position:relative;isolation:isolate;aspect-ratio:16/9;background:linear-gradient(155deg,#6c8899,#233445 46%,#121e24);overflow:hidden;border-radius:8px}
+video{width:100%;height:100%;object-fit:contain;background:black}video[hidden]{display:none}
+aside{--accent:#61e7ca;position:absolute;left:2%;top:3.55%;width:290px;border:1px solid #ffffff29;border-radius:13px;background:rgba(10,16,24,.87);box-shadow:0 4px 18px #0003;padding:13px 16px;pointer-events:none;font-variant-numeric:tabular-nums;line-height:1.35;transform-origin:left top}
+aside.right{left:auto;right:2%;transform-origin:right top}.row{justify-content:space-between}.brand{font-weight:600;font-size:14px;letter-spacing:.2px;gap:7px}
+svg{width:19px;height:19px;color:var(--accent)}.mode{gap:6px;font-size:12px;color:var(--accent);font-weight:500}.mode:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.rate{margin:9px 0 4px;gap:12px;font-size:26px;letter-spacing:-.6px;font-weight:500}
+.rate b{font-weight:600;color:var(--accent)}.rate span{color:#93a5b3;font-size:19px}.rate small{font-weight:400;font-size:13px;letter-spacing:0;color:#bdcbd8}#meta{font-size:12px;color:#c0ccda;word-spacing:2px}
+#detail{border-top:1px solid #ffffff24;margin-top:13px;padding-top:12px}dl{display:grid;grid-template-columns:1fr auto;gap:8px 10px;margin:0;font-size:13px}dt{color:#b5c1cf}dd{text-align:right;margin:0}#notice{font-size:12px;color:#ffd18c;margin-top:11px;border-top:1px solid #ffffff24;padding-top:9px}
+footer{color:#99a8b9;font-size:13px;margin-top:14px}footer button{font-size:13px}section:fullscreen{border-radius:0;width:100%;height:100%}button:focus-visible,select:focus-visible{outline:2px solid #61e7ca}
+</style>
+<main>
+<header><h1>PolarisFlow　<span style="color:#95a4b5;font-weight:400">PotPlayer 浮层样稿</span></h1>
+<nav><button id="compact">精简</button><button id="expanded">详细</button><button id="toggle">隐藏 · F2</button><button id="corner">移到右侧</button>
+<select aria-label="模拟场景" id="scenario"><option>NV12 插帧</option><option>P010 直通</option><option>提交超时</option></select></nav></header>
+<section id="stage">
+<video id="movie" src="../build-samples/skvideo/datasets/data/bikes.mp4" muted loop playsinline autoplay></video>
+<aside id="hud">
+<div class="row"><div class="brand"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0l2.4 9.6L24 12l-9.6 2.4L12 24l-2.4-9.6L0 12l9.6-2.4Z"/><circle cx="19" cy="5" r="1.6"/></svg>PolarisFlow</div><div id="mode" class="mode"></div></div>
+<div class="rate" id="rate"></div><div id="meta"></div>
+<div id="detail"><dl id="stats"></dl></div>
+<div id="notice" hidden>提交晚点 62.8 ms　·　已标记时间点</div>
+</aside></section>
+<footer><span>演示数据，与视频无关。F2 显隐，D 切换详情。视频仅在本地播放。</span>
+<nav><input type="file" id="file" accept="video/*" hidden><button id="choose">选择本地视频</button><button id="play">暂停</button><button id="full">全屏</button></nav></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id),hud=$('hud'),stage=$('stage'),movie=$('movie')
+let detail=false,url
+function layout(){
+ const w=stage.clientWidth,h=stage.clientHeight,ratio=movie.videoWidth/movie.videoHeight||w/h
+ const vw=Math.min(w,h*ratio),vh=Math.min(h,w/ratio)
+ const side=(w-vw)/2+Math.min(24,vw*.03)
+ hud.style.left=hud.classList.contains('right')?'auto':side+'px'
+ hud.style.right=hud.classList.contains('right')?side+'px':'auto'
+ hud.style.top=((h-vh)/2+Math.min(24,vh*.05))+'px'
+ hud.style.transform='scale('+Math.min(Math.max(0.84,vw/1280),1.35,vw*.92/290,vh*.85/(hud.offsetHeight||1))+')'
+}
+function draw(){
+ const pass=$('scenario').selectedIndex===1,late=$('scenario').selectedIndex===2
+ hud.style.setProperty('--accent',late?'#ffc276':pass?'#b9d6ff':'#61e7ca')
+ $('mode').textContent=pass?'原帧直通':'插帧中'
+ $('rate').innerHTML=(pass?'23.976': '23.976 <span>→</span> <b>59.940</b>')+' <small>fps'+(pass?'':' 目标')+'</small>'
+ $('meta').textContent=pass?'3840 × 2160　·　P010　·　10 bit':'1920 × 1080　·　NV12　·　Vulkan'
+ $('detail').hidden=!detail
+ const rows=[['显示刷新率','120 Hz'],[pass?'直通原因':'运动搜索',pass?'高位深输入':'Balanced · R6'],['输入 / 接收',pass?'625 / 625':'625 / 1561'],['下游拒收 / 渲染跳帧','0 / —'],['最近提交晚点',late?'62.8 ms':'0.3 ms'],['实测音画差','—']]
+ $('stats').innerHTML=rows.map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')
+ $('notice').hidden=!late
+ $('compact').setAttribute('aria-pressed',String(!detail&&!hud.hidden))
+ $('expanded').setAttribute('aria-pressed',String(detail&&!hud.hidden))
+ $('toggle').textContent=hud.hidden?'显示 · F2':'隐藏 · F2'
+ layout()
+}
+$('compact').onclick=()=>{detail=false;hud.hidden=false;draw()}
+$('expanded').onclick=()=>{detail=true;hud.hidden=false;draw()}
+$('toggle').onclick=()=>{hud.hidden=!hud.hidden;draw()}
+$('corner').onclick=()=>{$('corner').textContent=hud.classList.toggle('right')?'移到左侧':'移到右侧';layout()}
+$('scenario').onchange=draw
+$('choose').onclick=()=>$('file').click()
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(f);movie.src=url;movie.play().catch(()=>{})}
+movie.onloadedmetadata=()=>{movie.hidden=false;layout()}
+movie.onerror=()=>{movie.hidden=true;$('play').textContent='请选择兼容视频';layout()}
+movie.onplay=()=>{$('play').textContent='暂停'}
+movie.onpause=()=>{$('play').textContent='播放'}
+$('play').onclick=()=>movie.hidden?$('file').click():movie.paused?movie.play():movie.pause()
+$('full').onclick=()=>stage.requestFullscreen()
+document.onkeydown=e=>{if(e.repeat)return;if(e.key==='F2'){e.preventDefault();$('toggle').click()}if(e.code==='KeyD')$(detail?'compact':'expanded').click()}
+new ResizeObserver(layout).observe(stage)
+draw()
+</script></html>

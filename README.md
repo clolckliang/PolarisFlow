@@ -2,11 +2,25 @@
 
 面向 **Radeon RX 590 8GB（Polaris）** 的视频插帧实验项目。目标是在 Windows 上用 PotPlayer 播放电影，先在 1080p 源分辨率完成插帧，再由 MPC Video Renderer 输出到 4K 显示器。优先解决人物轮廓重影、镜头平移抖动和切镜混帧。
 
-**v0.3 离线核心** 支持双向半像素匹配、多尺度运动搜索和 Vulkan NV12 合成。默认 balanced，快速横移可试 pyramid。用 [pf-bench](apps/benchmark.cpp) 测量本机耗时。尚未在 RX 590 上实测。
+**v0.4.0（2026-12-13）** 提供 DirectShow 插帧滤镜、MPC-VR 渲染器包装、配置服务与属性页、OSD 和控制面板；便携包、校验值与已知限制见 [发布说明](docs/release-v0.4.0.md)。核心算法仍是双向半像素匹配 + 多尺度搜索 + Vulkan NV12 合成，默认 balanced；尚未在 RX 590 上实测。
 
-**播放器状态** 保留 [v0.2 MPC-VR 接入预览](docs/mpcvr.md) 的只读属性页和可选 PTS 观察器。当前适配器不向播放器插帧。需要旧接口时切换到 [archive/v0.2-preview](https://github.com/clolckliang/PolarisFlow/tree/archive/v0.2-preview)。新 CLI 以 `--vulkan` 取代旧的着色器路径，旧画质对照使用 `--mode=reference`。
+**Windows 播放器**　[PotPlayer 接入指南](docs/frc-quickstart.md) 介绍 FRC 渲染器包装模式。启用插帧后处理系统内存逐行 NV12，P010/P016 保持直通。旧版 [MPC-VR 适配器](docs/mpcvr.md) 只观察 PTS。命令行用 `--vulkan` 启用 GPU，用 `--mode=reference` 复现旧基线。
+
+[文档索引](docs/README.md) · [v0.4.0 发布说明](docs/release-v0.4.0.md) · [项目路线图](docs/roadmap.md) · [开发任务与扩展接口](docs/deepseek-tasks.md) · [OSD 使用与进度](docs/osd.md) · [同步验收记录](docs/m2-followups.md)
 
 [算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md) · [发布检查清单](docs/release-checklist.md) · [第三方依赖与许可](docs/third-party.md)
+
+## 快速安装（v0.4.0 便携包）
+
+1. 解压 `PolarisFlow-v0.4.0-win64.zip`，关闭播放器；
+2. 管理员 PowerShell 运行：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_renderer.ps1 `
+     -Build "$PWD\bin\PolarisFlowRenderer.ax"
+   ```
+3. 设置 `POLARISFLOW_FRC=1` 后启动 PotPlayer；不需要插帧时不设置，滤镜完全透传。
+
+PotPlayer 滤镜选择、10-bit、卸载与排错见 [快速上手](docs/frc-quickstart.md)；包内容与已知限制见 [v0.4.0 发布说明](docs/release-v0.4.0.md)。
 
 ## 一帧是怎样生成的
 

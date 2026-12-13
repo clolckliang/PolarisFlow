@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "operation": "BeginPreview",
+  "instanceId": "demo-01",
+  "expectedRevision": 7,
+  "previewId": 12,
+  "frameKey": {
+    "generation": 3,
+    "sourceIndex": 1,
+    "slot": 3,
+    "phase": {
+      "num": 1,
+      "den": 5
+    },
+    "pts100ns": 500000
+  },
+  "draft": {
+    "motion": {
+      "mode": "balanced",
+      "radius": 8
+    }
+  },
+  "compare": {
+    "mode": "wipe",
+    "axis": "x",
+    "split": 0.5
+  }
+}

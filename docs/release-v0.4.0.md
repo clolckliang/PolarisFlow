@@ -13,6 +13,7 @@ Windows DirectShow 实时插帧 + MPC-VR 渲染器包装 + 控制/诊断面板�
 | `pf-bench.exe` / `pf-convert.exe` / `pf-probe.exe` | 离线基准、转换与设备能力探测 |
 | `install_frc.ps1` / `install_renderer.ps1` | 安装/替换脚本（需管理员） |
 | `run_tests.ps1` | 运行 CTest |
+| `NOTICE.md` / `third_party/mpc-vr-GPL-3.0.md` | 许可与 GPL 再分发声明（必须随渲染器包装一起分发） |
 
 ## 主要能力
 
@@ -64,3 +65,7 @@ ctest --test-dir build-frc -C Release
 ## 说明
 
 本版本从发布提交打标签 `v0.4.0`；工作树中并行文档改动未包含在标签内。AB-01（暂停擦除）尚未实现，未包含。
+
+## 许可
+
+`PolarisFlowRenderer.ax` 引用 MPC-VR-Edition 的 `AutoCadence.h`，属于 **GPL-3.0-or-later 派生作品**。再分发时必须附带包内 `NOTICE.md` 与 `third_party/mpc-vr-GPL-3.0.md`，并保留源码获取方式（本仓库 + 子模块 `v0.3.1` / `240ad482`）。`PolarisFlowFRC.ax` 不包含该 GPL 头文件。

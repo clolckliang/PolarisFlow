@@ -2,19 +2,28 @@
 
 在打 tag 或分发前逐项执行并记录结果。区分本机核显、软件 Vulkan 和真实 RX 590 数据。
 
+## 0. 本次发布记录（v0.4.0）
+
+- 标签：`v0.4.0`（发布提交 `8323159`，`origin/dev`）；
+- Release：<https://github.com/clolckliang/PolarisFlow/releases/tag/v0.4.0>；
+- 资产：`PolarisFlow-v0.4.0-win64.zip`，SHA256 `9e06e2ec0c47f924211ed604240a6ead1ede1151055f915de281f8d99bf2259b`（含 NOTICE 与 GPL 全文；以包内 `SHA256SUMS.txt` 为准）；
+- 本机验证：Release 构建 + CTest **11/11**；`pf-convert --version` 为 0.4.0；面板自检通过；
+- 未完成：AV-05 30 min 长播、RX 590 实机、OSD 截图/字幕/跨屏、AB-01、M7。
+- 许可：根目录新增 `NOTICE.md`，渲染器包装必须随包分发 `third_party/mpc-vr-GPL-3.0.md`。
+
 ## 1. 构建与测试
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
+cmake -S . -B build-frc -G "Visual Studio 18 2026" -A x64 -DPF_FRC=ON -DPF_VULKAN=ON
+cmake --build build-frc --config Release --parallel
+ctest --test-dir build-frc -C Release --output-on-failure
 
 cmake -S . -B build-vk -G "Visual Studio 18 2026" -A x64 -DPF_VULKAN=ON -DPF_GPU_TESTS=ON
 cmake --build build-vk --config Release --parallel
 ctest --test-dir build-vk -C Release -V
 ```
 
-- 默认配置 9/9；开启 `PF_GPU_TESTS=ON` 后 10/10（额外包含 `gpu-parity`）。
+- 当前 `build-frc` Release 为 **11/11**（含 `panel-selftest`、`panel-window-selftest`）；GPU 专项测试以实际输出为准。
 - 记录 `Vulkan:` 后的设备名；软件 Vulkan（lavapipe）结果不能当作 RX 590 实时性能。
 - `gpu-parity` 内含层级用例（测试自行设置 `EXP_HIER=1`），会 dispatch `merge.comp`，无需手工加环境变量。
 
@@ -48,7 +57,7 @@ python tools\check_links.py     # 期望 broken=0
 git diff --check
 ```
 
-核对 README、`docs/frc-quickstart.md`、`docs/validation.md`、`docs/roadmap.md` 的命令、文件名大小写与当前构建选项。
+核对 README、`docs/README.md` 索引、`docs/frc-quickstart.md`、`docs/validation.md`、`docs/roadmap.md` 的命令、文件名大小写与当前构建选项。
 
 ## 5. 画质与性能记录
 
@@ -60,7 +69,7 @@ git diff --check
 ## 6. 依赖与许可
 
 - 按 [third-party.md](third-party.md) 核对依赖矩阵：Vulkan-Headers 仅构建期，FFmpeg/Python 只用于测试与样片；
-- **仓库目前没有 `LICENSE`**：公开或分发前先由所有者决定许可证并添加；
-- **GPL 边界**：`PolarisFlowRenderer.ax` 引用 MPC-VR-Edition 的 `AutoCadence.h`（GPL-3.0-or-later），分发时需附许可证文本与源码获取方式；`PolarisFlowFRC.ax` 不含该头文件；
+- **仓库目前没有 `LICENSE`**：公开或分发前先由所有者决定许可证并添加；根目录 [NOTICE.md](../NOTICE.md) 记录当前许可事实；
+- **GPL 边界**：`PolarisFlowRenderer.ax` 引用 MPC-VR-Edition 的 `AutoCadence.h`（GPL-3.0-or-later），分发时必须附带 [GPL-3.0 全文](../third_party/mpc-vr-GPL-3.0.md) 与源码获取方式；`PolarisFlowFRC.ax` 不含该头文件；
 - 样片、电影片段、`.ax`/`.exe`/`.spv` 与探针日志不入库；
 - 若引入神经网络权重或第三方库，记录来源、版本、许可、硬件要求和无该依赖时的行为。
