@@ -602,6 +602,7 @@ HRESULT PinBase::ReceiveConnection(IPin *other, const AM_MEDIA_TYPE *type) {
         return hr;
     }
     attach(other, type);
+    noteEvent(L"connect: input accepted");
     return S_OK;
 }
 
@@ -673,8 +674,7 @@ HRESULT PinBase::QueryId(LPWSTR *id) {
 }
 
 HRESULT PinBase::EnumMediaTypes(IEnumMediaTypes **out) {
-    std::fprintf(stderr, "trace: EnumMediaTypes\n");
-    std::fflush(stderr);
+    noteEvent(L"query: EnumMediaTypes");
     if (!out)
         return E_POINTER;
     *out = nullptr;
@@ -1413,6 +1413,7 @@ class PinEnum final : public IEnumPins {
 };
 
 HRESULT Filter::EnumPins(IEnumPins **out) {
+    noteEvent(L"query: EnumPins");
     if (!out)
         return E_POINTER;
     *out = new (std::nothrow) PinEnum(this);

@@ -1,4 +1,4 @@
-# 一键构建 + 全套测试（Windows / MSVC）。只做增量构建，不删除任何已有目录。
+﻿# 一键构建 + 全套测试（Windows / MSVC）。只做增量构建，不删除任何已有目录。
 #
 #   .\tools\run_tests.ps1                 # CPU + Vulkan 构建，跑全部 CTest，再做一次 CPU/Vulkan 对照
 #   .\tools\run_tests.ps1 -SkipBuild      # 只跑测试

@@ -1,4 +1,4 @@
-# PolarisFlowFRC.ax 安装、卸载与自检。
+﻿# PolarisFlowFRC.ax 安装、卸载与自检。
 #
 #   .\tools\install_frc.ps1              # 只检查：文件、导出、注册状态、播放环境
 #   .\tools\install_frc.ps1 -Register    # 注册（需要管理员 PowerShell）

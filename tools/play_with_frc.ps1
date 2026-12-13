@@ -1,4 +1,4 @@
-# 用插帧开关启动 PotPlayer。
+﻿# 用插帧开关启动 PotPlayer。
 #
 #   .\tools\play_with_frc.ps1                       # 只启动播放器
 #   .\tools\play_with_frc.ps1 -File "D:\movie.mkv"  # 启动并打开文件
@@ -35,7 +35,11 @@ if ($File) {
 }
 
 Write-Host "播放器：$player"
-Start-Process -FilePath $player -ArgumentList $arguments
+if ($arguments.Count -gt 0) {
+    Start-Process -FilePath $player -ArgumentList $arguments
+} else {
+    Start-Process -FilePath $player
+}
 Start-Sleep -Seconds 2
 
 $process = Get-Process PotPlayerMini64, PotPlayerMini -ErrorAction SilentlyContinue | Select-Object -First 1
