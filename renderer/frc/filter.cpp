@@ -614,8 +614,10 @@ class Filter final : public IBaseFilter {
     REFERENCE_TIME mediaBase_ = 0;
     bool hasBase_ = false;
     std::atomic<bool> pacing_{false};
-    bool destinationSet_ = false;
-    bool destinationLogged_ = false;
+    IBasicVideo *innerBasic_ = nullptr;
+    IVideoWindow *innerWindow_ = nullptr;
+    int destWidth_ = 0;
+    int destHeight_ = 0;
 #endif
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
@@ -1091,6 +1093,10 @@ Filter::~Filter() {
 #ifdef PF_RENDERER_MODE
     if (innerIn_)
         innerIn_->Release();
+    if (innerBasic_)
+        innerBasic_->Release();
+    if (innerWindow_)
+        innerWindow_->Release();
     if (inner_)
         inner_->Release();
     if (innerModule_)
@@ -1457,6 +1463,12 @@ HRESULT Filter::ensureInner() {
     }
     innerModule_ = module;
     noteEvent(L"renderer: MPC Video Renderer created");
+    if (FAILED(inner_->QueryInterface(IID_IBasicVideo,
+                                      reinterpret_cast<void **>(&innerBasic_))))
+        innerBasic_ = nullptr;
+    if (FAILED(inner_->QueryInterface(IID_IVideoWindow,
+                                      reinterpret_cast<void **>(&innerWindow_))))
+        innerWindow_ = nullptr;
     if (std::getenv("POLARISFLOW_FRC_INNER_GRAPH") && graph_) {
         if (SUCCEEDED(graph_->AddFilter(inner_, L"PolarisFlow MPCVR"))) {
             innerInGraph_ = true;
@@ -1558,38 +1570,26 @@ void Filter::pace(REFERENCE_TIME media) {
 // destination rectangle is empty. Players normally set it; when the filter is
 // hosted the player may never do so, so fill it in from the owner window.
 void Filter::ensureDestination() {
-    if (destinationSet_ || !inner_)
+    if (!inner_ || !innerBasic_ || !innerWindow_)
         return;
-    IBasicVideo *basic = nullptr;
-    if (FAILED(inner_->QueryInterface(IID_IBasicVideo, reinterpret_cast<void **>(&basic))) ||
-        !basic)
-        return;
-    long width = 0, height = 0;
     OAHWND owner = 0;
-    IVideoWindow *window = nullptr;
-    if (SUCCEEDED(inner_->QueryInterface(IID_IVideoWindow, reinterpret_cast<void **>(&window))) &&
-        window) {
-        if (SUCCEEDED(window->get_Owner(&owner)) && owner) {
-            RECT rect{};
-            if (GetClientRect(reinterpret_cast<HWND>(owner), &rect)) {
-                width = rect.right - rect.left;
-                height = rect.bottom - rect.top;
-            }
-        }
-        window->Release();
-    }
-    if (width > 0 && height > 0 &&
-        SUCCEEDED(basic->SetDestinationPosition(0, 0, width, height))) {
-        destinationSet_ = true;
-        noteEvent(L"renderer: destination rectangle set");
-    } else if (!destinationLogged_) {
-        destinationLogged_ = true;
-        wchar_t line[160]{};
-        StringCchPrintfW(line, 160, L"renderer: destination pending owner=0x%lX size=%ldx%ld",
-                         static_cast<unsigned long>(owner), width, height);
-        noteEvent(line);
-    }
-    basic->Release();
+    if (FAILED(innerWindow_->get_Owner(&owner)) || !owner)
+        return;
+    RECT rect{};
+    if (!GetClientRect(reinterpret_cast<HWND>(owner), &rect))
+        return;
+    const long width = rect.right - rect.left;
+    const long height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0 || (width == destWidth_ && height == destHeight_))
+        return;
+    if (FAILED(innerBasic_->SetDestinationPosition(0, 0, width, height)))
+        return;
+    wchar_t line[160]{};
+    StringCchPrintfW(line, 160, L"renderer: destination %ls %ldx%ld",
+                     destWidth_ ? L"updated" : L"set", width, height);
+    noteEvent(line);
+    destWidth_ = width;
+    destHeight_ = height;
 }
 #endif
 
@@ -1743,8 +1743,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
     if (flushing_ || !format_.valid)
         return S_FALSE;
 #ifdef PF_RENDERER_MODE
-    if (!destinationSet_)
-        ensureDestination();
+    ensureDestination();
 #endif
     ++framesIn_;
     if (!enabled_) {

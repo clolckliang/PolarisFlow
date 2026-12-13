@@ -212,6 +212,7 @@ int wmain(int argc, wchar_t **argv) {
     int seconds = 12;
     int width = 1280, height = 720;
     bool stockRenderer = false;
+    bool resizeTest = false;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"--seconds" && i + 1 < argc)
@@ -222,6 +223,8 @@ int wmain(int argc, wchar_t **argv) {
             height = _wtoi(argv[++i]);
         else if (arg == L"--control")
             stockRenderer = true;
+        else if (arg == L"--resize")
+            resizeTest = true;
         else if (arg.rfind(L"--", 0) != 0)
             file = arg;
     }
@@ -349,6 +352,7 @@ int wmain(int argc, wchar_t **argv) {
 
     const DWORD start = GetTickCount();
     int tick = 0;
+    bool resized = false;
     for (;;) {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -356,6 +360,14 @@ int wmain(int argc, wchar_t **argv) {
             DispatchMessageW(&message);
         }
         const DWORD elapsed = GetTickCount() - start;
+        if (resizeTest && !resized && elapsed > 2500) {
+            MoveWindow(window, 60, 60, 1000, 700, TRUE);
+            RECT client{};
+            GetClientRect(window, &client);
+            MoveWindow(videoWindow, 0, 0, client.right, client.bottom, TRUE);
+            resized = true;
+            std::puts("resized window");
+        }
         if (elapsed > DWORD(seconds) * 1000) {
             std::wprintf(L"break at %lu ms\n", static_cast<unsigned long>(elapsed));
             break;
