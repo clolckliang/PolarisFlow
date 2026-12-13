@@ -91,12 +91,17 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     Search fine = grid_;
     if (mode == Mode::Pyramid)
         fine.radius = std::min(radius, 4);
+    // Run the coarse levels first so the fine pair is the last upload; the
+    // Vulkan matcher keeps that pair resident for the following render.
+    const bool pyramid = mode == Mode::Pyramid;
+    const bool hierarchical = pyramid || (mode == Mode::Balanced && hierarchicalProbe());
+    const int limit = pyramid ? grid_.radius : hierarchicalLimit();
+    if (hierarchical)
+        collectCoarse(limit);
     fields_ = matcher.estimate(s, a, b, fine);
     verify(s, fields_, fine);
-    if (mode == Mode::Pyramid)
-        extendSearch();
-    if (mode == Mode::Balanced && hierarchicalProbe())
-        extendSearch(hierarchicalLimit());
+    if (hierarchical)
+        mergeCoarse(limit);
 }
 void Pair::verify(Size s, const Fields &fields, Search grid) {
     const int limit = grid.radius * grid.pel;

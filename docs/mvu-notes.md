@@ -174,3 +174,16 @@ merge 门限几乎不影响质量（粗层贡献本来就集中在高残差块�
 | 4 点 merge（1080p） | — | — | — | 38.2 / 53.4 ms | 16/48 |
 
 把 merge 的 SAD 测试减少 4 倍只把 p95 从约 53 ms 压到约 49 ms，画质反而少了 0.38 dB。说明成本主要来自**每层一次 GPU 提交 + 字段回读**，而不是 CPU merge。层级路径要进实播，必须把多尺度搜索放进同一次 dispatch（或在 shader 内部做粗层预测），否则不值得继续调参。
+
+### 7.6 coarse-before-fine 重排
+
+把 `extendSearch` 拆成 `collectCoarse`（先算粗层）与 `mergeCoarse`（细层场算完后再合并），保证细层帧是最后一次上传、Vulkan matcher 在随后合成时仍持有它。质量不变（仅 1/2 层仍为 BBB 35.059 / bikes 27.112，CPU/Vulkan parity 通过）。
+
+1080p Vulkan，仅 1/2 层、limit 16：
+
+| 版本 | interval p50 / p95 | above |
+| --- | ---: | ---: |
+| 旧顺序（粗层后重传细层） | 38.2 / 53.4 ms | 16/48 |
+| coarse-before-fine | 37.0–37.2 / 52.1–52.9 ms | 16/48 |
+
+只拿回约 1 ms。剩下的约 10 ms 是**每次 GPU 提交的固定延迟**（上传 + dispatch + fence 等待），不是带宽或重传。结论：层级默认化必须在单次 dispatch 内完成多尺度，继续在提交次数上做小修小补收益很低。重排本身无回归，保留。

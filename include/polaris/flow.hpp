@@ -84,6 +84,14 @@ class Pair {
     Mode mode_;
     Search grid_;
     Fields fields_;
+    struct Coarse {
+        Size size;
+        Fields fields;
+        int scale = 2;
+    };
+    std::vector<Coarse> coarse_;
+    void collectCoarse(int limit = 0);
+    void mergeCoarse(int limit = 0);
     void extendSearch(int limit = 0);
     static void verify(Size, const Fields &, Search);
     Frame synthesize(double phase) const;

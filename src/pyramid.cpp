@@ -105,11 +105,12 @@ void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coars
 }
 } // namespace
 
-void Pair::extendSearch(int limitOverride) {
+void Pair::collectCoarse(int limitOverride) {
     const int limit = limitOverride > 0 ? limitOverride : grid_.radius;
     const int maxScale = hierarchicalScales();
     Size from = size_;
     Frame a, b;
+    coarse_.clear();
     for (int scale : {2, 4}) {
         if (scale > maxScale)
             break;
@@ -121,9 +122,25 @@ void Pair::extendSearch(int limitOverride) {
         Search grid{std::min(4, (limit + scale - 1) / scale), 4, 2};
         auto coarse = matcher_.estimate(low, a, b, grid);
         verify(low, coarse, grid);
-        merge(size_, a_, b_, fields_.forward, low, coarse.forward, scale, limit);
-        merge(size_, b_, a_, fields_.reverse, low, coarse.reverse, scale, limit);
+        // Keep the coarse fields only: the reduced frames are no longer needed
+        // and dropping them frees the buffers before the fine estimate.
+        coarse_.push_back({low, std::move(coarse), scale});
         from = low;
     }
+}
+
+void Pair::mergeCoarse(int limitOverride) {
+    const int limit = limitOverride > 0 ? limitOverride : grid_.radius;
+    for (auto &level : coarse_) {
+        merge(size_, a_, b_, fields_.forward, level.size, level.fields.forward, level.scale,
+              limit);
+        merge(size_, b_, a_, fields_.reverse, level.size, level.fields.reverse, level.scale,
+              limit);
+    }
+}
+
+void Pair::extendSearch(int limitOverride) {
+    collectCoarse(limitOverride);
+    mergeCoarse(limitOverride);
 }
 } // namespace polaris
