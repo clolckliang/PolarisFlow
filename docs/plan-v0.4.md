@@ -1,5 +1,7 @@
 # v0.4 开发计划（草案）
 
+近期待办。长期路线（终态、M2–M8、决策门）见 [端到端路线图](roadmap.md)。
+
 基于 commit `363fef7` 的环境基线：[Windows 环境](environment.md) · [画质记录](validation.md) · [设计取舍](design.md)。
 
 ## 起点数据
