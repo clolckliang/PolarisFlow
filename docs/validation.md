@@ -78,3 +78,33 @@ python tools/compare_mvu.py build-vk/Release/pf-convert.exe --vulkan --no-mvu
 - 30→60 上线性混合在运动区仍高于 balanced（17.979 对 17.769），与全帧结论一致；24→60 上 balanced 反超（19.539 对 18.649）。
 - 所有模式的时序比都小于 1，说明当前算法比参考序列更平滑。这不等于观感更好——过平滑会表现为运动拖影，需要实播和真实片源判断。
 - 这些数字只覆盖两组合成样片，不构成对电影素材的结论。
+
+### 5.1 四组样片的运动区与时序
+
+装上 sk-video 后可复现完整四组（`bikes.mp4` 0.5 MB、`bigbuckbunny.mp4` 1.0 MB，本地生成，不入库）：
+
+```powershell
+python -m pip install --no-deps --target build-samples sk-video==1.1.10
+$env:PYTHONPATH = "$PWD/build-samples"
+python -c "import skvideo.datasets as d; d.bikes(); d.bigbuckbunny()"
+python tools/compare_mvu.py build-vk/Release/pf-convert.exe --vulkan --samples build-samples/skvideo/datasets/data
+```
+
+运动区 PSNR（occ）与时序比，取三个代表方案：
+
+| 样片与帧率 | balanced occ / 时序比 | pyramid occ / 时序比 | MVU 2/4 occ / 时序比 |
+| --- | ---: | ---: | ---: |
+| testsrc2 30→60 | 17.769 / 0.832 | 17.778 / 0.833 | 18.324 / 0.916 |
+| testsrc2 24→60 | 19.539 / 0.781 | 19.523 / 0.784 | 19.067 / 0.980 |
+| Big Buck Bunny 12.5→25 | 23.086 / 0.948 | 25.568 / 0.978 | 25.287 / 1.431 |
+| bikes 12.5→25 | 17.707 / 1.088 | 18.416 / 1.111 | 19.113 / 1.219 |
+
+读法：
+
+- 运动区的排序基本跟随全帧：pyramid 在动画与实拍上最好，24→60 上 balanced 仍领先 MVU。
+- bikes 上 MVU 的运动区领先 pyramid 0.70 dB，全帧领先 0.74 dB，两者同量级。因此 bikes 的差距不能只归因于遮挡；搜索与细化本身同样落后，G2 需要分别验证这两项再决定 M5 的重点。
+- 时序比在 BBB 与 bikes 上 MVU 明显高于 1（1.43 / 1.22），我们接近 1。哪个更好需要主观对照，指标本身不判断方向。
+
+### 5.2 未采用的实验：4 像素网格金字塔
+
+把金字塔搜索的细网格从 8 像素改成 4 像素（名义 `pyramid4`）在四组样片上全部退化：30→60 30.785（对照 30.906）、24→60 31.551（31.661）、Big Buck Bunny 33.652（35.346）、bikes 26.899（27.615）。实验同时暴露并修复了 `merge` 硬编码 8 像素步长的问题；修复后 8 像素路径的输出哈希不变，4 像素路径仍全面落后，因此没有保留该模式。结论：在当前合成核与投影方式下，加密细网格不带来收益，后续画质工作应转向搜索质量与遮挡置信度，而不是采样密度。
