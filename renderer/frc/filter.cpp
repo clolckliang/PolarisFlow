@@ -636,6 +636,8 @@ class Filter final : public IBaseFilter {
     int destHeight_ = 0;
 #endif
     Rate source_{24, 1}, target_{60, 1};
+    int radius_ = 6;
+    bool radiusLogged_ = false;
     std::unique_ptr<frc::Pipeline> pipeline_;
     bool logged_ = false;
     bool flushing_ = false;
@@ -1410,9 +1412,15 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
         // 10-bit sources are forwarded untouched; the pipeline is 8-bit only.
         pipeline_.reset();
     } else {
+        radius_ = 6;
+        if (const char *env = std::getenv("POLARISFLOW_FRC_RADIUS")) {
+            const int value = std::atoi(env);
+            if (value >= 1 && value <= 16)
+                radius_ = value;
+        }
         try {
             pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_,
-                                                        Mode::Balanced, 4, *matcher_);
+                                                        Mode::Balanced, radius_, *matcher_);
             pipeline_->setPassthrough(!enabled_);
         } catch (...) {
             return E_FAIL;
@@ -1422,6 +1430,12 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
         noteStart(enabled_, backend_, source_, target_, format_.stride, format_.size.width,
                   format_.size.height);
         logged_ = true;
+    }
+    if (!radiusLogged_) {
+        wchar_t line[64]{};
+        StringCchPrintfW(line, 64, L"config: balanced radius=%d", radius_);
+        noteEvent(line);
+        radiusLogged_ = true;
     }
     if (!accepted_)
         accepted_ = cloneType(type);

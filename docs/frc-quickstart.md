@@ -41,6 +41,8 @@ $env:POLARISFLOW_FRC = '1'
 
 不设置时滤镜完全透传，播放器行为与未安装时一致。排查时可用 `$env:POLARISFLOW_FRC_GPU = '0'` 强制 CPU 后端。
 
+搜索半径默认 6（半像素单位，1080p 下 p95 约 33 ms），可用 `$env:POLARISFLOW_FRC_RADIUS = '4'`（1–16）改回或加大；半径越大画质略好、代价更高，取舍见 [validation.md](validation.md) §5.3。
+
 也可以直接用脚本：
 
 ```powershell

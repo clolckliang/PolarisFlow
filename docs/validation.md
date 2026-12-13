@@ -110,6 +110,29 @@ python tools/compare_mvu.py build-vk/Release/pf-convert.exe --vulkan --samples b
 
 把金字塔搜索的细网格从 8 像素改成 4 像素（名义 `pyramid4`）在四组样片上全部退化：30→60 30.785（对照 30.906）、24→60 31.551（31.661）、Big Buck Bunny 33.652（35.346）、bikes 26.899（27.615）。实验同时暴露并修复了 `merge` 硬编码 8 像素步长的问题；修复后 8 像素路径的输出哈希不变，4 像素路径仍全面落后，因此没有保留该模式。结论：在当前合成核与投影方式下，加密细网格不带来收益，后续画质工作应转向搜索质量与遮挡置信度，而不是采样密度。
 
+### 5.3 搜索半径与 bikes 差距（G2 证据）
+
+固定 `balanced`、只改搜索半径（半像素单位），bikes 与 1080p Vulkan 合成平移的代价：
+
+| radius | bikes Y | bikes occ | interval p50 / p95 | above 41.67 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 26.937 | 17.707 | 24.2 / 28.3 ms | 0/48 |
+| 6 | 27.020 | 17.795 | 29.7 / 33.1 ms | 0/48 |
+| 8 | 27.130 | 17.915 | 31.5 / 36.5 ms | 0/48 |
+| 12 | 27.464 | 18.260 | 42.7 / 44.6 ms | 37/48 |
+| 16（pyramid） | 27.615 | 18.416 | ≈40 / 60 ms | ≈17/48 |
+
+四组样片 `balanced` radius 6 对 4：testsrc2 30→60 30.902→30.910、24→60 31.690→31.668、Big Buck Bunny 33.349→**34.127**（+0.78）、bikes 26.937→27.020（+0.08）。
+
+读法：半径 4→16 能拿回约 0.7 dB 中的大部分，说明 bikes 与 MVU 的差距有相当一部分来自**搜索范围**而不只是遮挡；半径 12 起超出 41.67 ms 预算。滤镜默认取 **6**（`POLARISFLOW_FRC_RADIUS=1..16` 可覆盖），1080p p95 33.1 ms 保留约 20% 余量；剩余约 0.6–0.7 dB 仍需遮挡/细化，属于 M5 后续工作。
+
+复现（不需要 MVU）：
+
+```powershell
+python tools/compare_mvu.py build-vk/Release/pf-convert.exe --no-mvu --samples build-samples/skvideo/datasets/data --no-testsrc --mode balanced --radius 6
+.\build-frc\Release\pf-bench.exe --vulkan --radius 6
+```
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。

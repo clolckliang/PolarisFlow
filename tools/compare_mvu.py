@@ -74,11 +74,14 @@ def evaluate(args, name, inputs, source, target, truth):
     with tempfile.TemporaryDirectory() as root:
         src = Path(root) / "in.nv12"
         src.write_bytes(inputs.tobytes())
-        for mode in ("reference", "blend", "balanced", "overlap", "dense", "pyramid"):
+        modes = (args.mode,) if args.mode else ("reference", "blend", "balanced", "overlap",
+                                                "dense", "pyramid")
+        for mode in modes:
             def convert(vk):
                 dst = Path(root) / f"{mode}-{vk}.nv12"
+                radius = args.radius if args.radius is not None else (16 if mode == "pyramid" else 4)
                 cmd = [str(args.converter.resolve()), "320", "180", str(source), str(target),
-                       str(src), str(dst), "16" if mode == "pyramid" else "4", "--mode=" + mode]
+                       str(src), str(dst), str(radius), "--mode=" + mode]
                 if vk:
                     cmd.append("--vulkan")
                 subprocess.run(cmd, check=True)
@@ -113,18 +116,26 @@ def main():
     parser.add_argument("--vulkan", action="store_true", help="also require byte parity")
     parser.add_argument("--no-mvu", action="store_true", help="skip VapourSynth")
     parser.add_argument("--samples", type=Path, help="scikit-video datasets/data directory")
+    parser.add_argument("--radius", type=int, help="override the search radius (experiments)")
+    parser.add_argument("--mode", choices=("reference", "blend", "balanced", "overlap", "dense",
+                                           "pyramid"), help="only run this mode (experiments)")
+    parser.add_argument("--clip", help="only this sample clip (experiments)")
+    parser.add_argument("--no-testsrc", action="store_true", help="skip the synthetic testsrc2")
     args = parser.parse_args()
     if not args.no_mvu:
         import vapoursynth as vs
         print("VS", vs.__version__, "MVUtensils", vs.core.mvu.version)
-    for fps in (60, 120):
-        frames = read(["-f", "lavfi", "-i", f"testsrc2=size=320x180:rate={fps}"], fps + 1)
-        source = 30 if fps == 60 else 24
-        evaluate(args, "testsrc2", frames[::fps // source], source, 60, frames[::fps // 60])
+    if not args.no_testsrc:
+        for fps in (60, 120):
+            frames = read(["-f", "lavfi", "-i", f"testsrc2=size=320x180:rate={fps}"], fps + 1)
+            source = 30 if fps == 60 else 24
+            evaluate(args, "testsrc2", frames[::fps // source], source, 60, frames[::fps // 60])
     if args.samples:
         scale = ("scale=320:180:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                  "pad=320:180:(ow-iw)/2:(oh-ih)/2")
         for clip in ("bigbuckbunny", "bikes"):
+            if args.clip and clip != args.clip:
+                continue
             frames = read(["-i", str(args.samples / (clip + ".mp4")), "-vf", scale], 61)
             evaluate(args, clip, frames[::2], Fraction(25, 2), 25, frames)
 

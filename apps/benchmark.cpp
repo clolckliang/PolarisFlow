@@ -35,8 +35,8 @@ void pan(Frame &frame, Size s, int offset) {
             frame[y * s.width + x] = Byte(16 + (pos * 17 + y * 23 + (pos / 8) * (y / 8)) % 219);
         }
 }
-void measure(Matcher &matcher, Size s, int intervals, Mode mode) {
-    int radius = mode == Mode::Pyramid ? 16 : 4;
+void measure(Matcher &matcher, Size s, int intervals, Mode mode, int balancedRadius = 4) {
+    int radius = mode == Mode::Pyramid ? 16 : balancedRadius;
     Frame a(s.bytes(), 128), b(s.bytes(), 128);
     Samples prepare, render, total;
     Cadence clock({24, 1}, {60, 1});
@@ -78,13 +78,16 @@ void measure(Matcher &matcher, Size s, int intervals, Mode mode) {
 } // namespace
 int main(int argc, char **argv) try {
     bool quick = false, vulkan = false;
+    int balancedRadius = 4;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--vulkan")
             vulkan = true;
         else if (std::string_view(argv[i]) == "--quick")
             quick = true;
+        else if (std::string_view(argv[i]) == "--radius" && i + 1 < argc)
+            balancedRadius = std::stoi(argv[++i]);
         else
-            throw std::invalid_argument("usage: pf-bench [--vulkan] [--quick]");
+            throw std::invalid_argument("usage: pf-bench [--vulkan] [--quick] [--radius N]");
     }
     std::unique_ptr<Matcher> matcher = std::make_unique<CpuMatcher>();
     if (vulkan) {
@@ -98,7 +101,7 @@ int main(int argc, char **argv) try {
     std::cout << s.width << "x" << s.height << " 24->60 synthetic pan, "
               << (vulkan ? "Vulkan" : "CPU") << " (no decode, scaling or presentation)\n";
     for (auto mode : {Mode::Balanced, Mode::Pyramid})
-        measure(*matcher, s, quick ? 4 : 48, mode);
+        measure(*matcher, s, quick ? 4 : 48, mode, balancedRadius);
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
