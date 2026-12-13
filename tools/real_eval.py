@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--frames", type=int, default=61)
     parser.add_argument("--converter", default="build-vk/Release/pf-convert.exe")
     parser.add_argument("--radius", default="6")
+    parser.add_argument("--reach", default="1.2")
     args = parser.parse_args()
     ffmpeg = shutil.which("ffmpeg")
     converter = os.path.abspath(args.converter)
@@ -52,7 +53,7 @@ def main():
         open(src, "wb").write(source.tobytes())
         for tag, extra in (("baseline", {}),
                            ("window", {"POLARISFLOW_EXP_WINDOW": "1",
-                                       "POLARISFLOW_EXP_WINDOW_REACH": "1.2"})):
+                                       "POLARISFLOW_EXP_WINDOW_REACH": args.reach})):
             env = os.environ.copy()
             env.update(extra)
             if os.path.exists(out):
@@ -69,3 +70,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
