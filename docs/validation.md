@@ -213,7 +213,20 @@ python tools/real_eval.py "D:\path\to\movie.mkv" --start 400
 
 只有合成彩条在弱强度下 +0.02 dB，BBB 单调退化（最高 −0.38），时序 flicker 变差。**否决**：色度不应该跟随“亮度相对直接混合的偏离”，该量主要反映运动/遮挡误差而不是真实的色度变化。
 
-下一步 M7 应改为**逐帧空间 CfL**：在每个源帧内用亮度高频预测色度高频（`U' = U + a·(Y − blur(Y))`），在 warp 采样前/中修正；必须放进共享 `warp.inc` 才能保持 CPU/Vulkan 逐字节一致，且需要先做离线 alpha 实验确认收益。
+随后用离线脚本（[tools/cfl_offline.py](../tools/cfl_offline.py)）试了**空间 CfL** 的三种放置方式，`balanced`、radius 6、逐帧最小二乘拟合 alpha：
+
+1. 插值后 `U' = U + s·alpha·(Y − blur(Y))`；
+2. 插值后 `U' = blur(U) + s·alpha·(Y − blur(Y))`；
+3. 对源帧先做同样修正再插值。
+
+| 变体 | BBB UV | bikes UV |
+| --- | ---: | ---: |
+| 基线 | 50.174 | 50.460 |
+| 插值后 add，s=0.25 | 50.069 | 50.450 |
+| 插值后 replace，s=0.25 | 41.578 | 49.115 |
+| 源帧 add，s=0.1 | 50.173 | 50.460 |
+
+插值后 add 最好也只有 −0.01～−0.10；replace 直接损失 8.6 dB；源帧修正 s=0.1 持平、更强退化；flicker 全部持平或变差。**结论：在 NV12 4:2:0 输出链路上，CfL 的“亮度高频→色度高频”假设没有可确认的收益**，M7 的 CfL 方向暂停，除非将来输出改为 RGB/4:4:4（或引入 KrigBilateral 的上采样场景）。M7 剩余工作转向 4K 输出链路验证。
 
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
