@@ -1,5 +1,7 @@
 # PolarisFlow
 
+自有代码采用 [Apache-2.0](LICENSE)。已有单独许可声明的文件和上游代码保留原许可。包含 MPC-VR-Edition 的 GPL 代码时，分发要求见 [NOTICE.md](NOTICE.md)。
+
 面向 **Radeon RX 590 8GB（Polaris）** 的视频插帧实验项目。目标是在 Windows 上用 PotPlayer 播放电影，先在 1080p 源分辨率完成插帧，再由 MPC Video Renderer 输出到 4K 显示器。优先解决人物轮廓重影、镜头平移抖动和切镜混帧。
 
 **v0.4.0（2026-12-13）** 提供 DirectShow 插帧滤镜、MPC-VR 渲染器包装、配置服务与属性页、OSD 和控制面板；便携包、校验值与已知限制见 [发布说明](docs/release-v0.4.0.md)。核心算法仍是双向半像素匹配 + 多尺度搜索 + Vulkan NV12 合成，默认 balanced；尚未在 RX 590 上实测。

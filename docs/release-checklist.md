@@ -69,7 +69,7 @@ git diff --check
 ## 6. 依赖与许可
 
 - 按 [third-party.md](third-party.md) 核对依赖矩阵：Vulkan-Headers 仅构建期，FFmpeg/Python 只用于测试与样片；
-- **仓库目前没有 `LICENSE`**：公开或分发前先由所有者决定许可证并添加；根目录 [NOTICE.md](../NOTICE.md) 记录当前许可事实；
-- **GPL 边界**：`PolarisFlowRenderer.ax` 引用 MPC-VR-Edition 的 `AutoCadence.h`（GPL-3.0-or-later），分发时必须附带 [GPL-3.0 全文](../third_party/mpc-vr-GPL-3.0.md) 与源码获取方式；`PolarisFlowFRC.ax` 不含该头文件；
+- 自有代码采用 [Apache-2.0](../LICENSE)。检查发布包是否包含根目录的 `LICENSE` 和 [NOTICE.md](../NOTICE.md)，并保留第三方组件的适用声明。
+- 旧版 `PolarisFlow.ax` 引用 MPC-VR-Edition 的 `AutoCadence.h`（GPL-3.0-or-later）。渲染器包保留 [GPL-3.0 全文](../third_party/mpc-vr-GPL-3.0.md)，核对具体版本、所含组件与对应源码获取方式。区分 `renderer/frc` 的 `PolarisFlowRenderer.ax`、`PolarisFlowFRC.ax` 和旧版适配器。
 - 样片、电影片段、`.ax`/`.exe`/`.spv` 与探针日志不入库；
 - 若引入神经网络权重或第三方库，记录来源、版本、许可、硬件要求和无该依赖时的行为。
