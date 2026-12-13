@@ -537,6 +537,7 @@ class Filter final : public IBaseFilter {
     HRESULT ensureInner();
     HRESULT findInnerInput();
     void forwardState(FILTER_STATE state);
+    void pace(REFERENCE_TIME media);
 #endif
     bool enabled() const { return enabled_; }
 
@@ -590,6 +591,10 @@ class Filter final : public IBaseFilter {
     IPin *innerIn_ = nullptr;
     bool wiring_ = false;
     HMODULE innerModule_ = nullptr;
+    REFERENCE_TIME clockBase_ = 0;
+    REFERENCE_TIME mediaBase_ = 0;
+    bool hasBase_ = false;
+    std::atomic<bool> pacing_{false};
 #endif
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
@@ -947,6 +952,9 @@ void OutputPin::endStream() {
 }
 
 HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end) {
+#ifdef PF_RENDERER_MODE
+    owner()->pace(start);
+#endif
     if (!allocator_ || !sink_)
         return VFW_E_NOT_CONNECTED;
     IMediaSample *sample = nullptr;
@@ -1433,6 +1441,40 @@ void Filter::forwardState(FILTER_STATE state) {
     }
     media->Release();
 }
+
+// A renderer presents in real time. MPC-VR is not in the player's graph, so
+// nothing else blocks the decoder; without this wait the whole chain runs at
+// full speed and the video looks fast-forwarded.
+void Filter::pace(REFERENCE_TIME media) {
+    if (!clock_ || !pacing_.load())
+        return;
+    if (!hasBase_) {
+        clock_->GetTime(&clockBase_);
+        mediaBase_ = media;
+        hasBase_ = true;
+    }
+    REFERENCE_TIME due = clockBase_ + (media - mediaBase_);
+    for (;;) {
+        if (!pacing_.load() || state_ != State_Running)
+            return;
+        REFERENCE_TIME now = 0;
+        clock_->GetTime(&now);
+        if (now >= due)
+            return;
+        // A seek or a long stall should not make us sleep through the gap.
+        if (due - now > 5000000) {
+            clockBase_ = now;
+            mediaBase_ = media;
+            return;
+        }
+        DWORD millis = DWORD((due - now) / 10000);
+        if (millis > 5)
+            millis = 5;
+        if (millis == 0)
+            millis = 1;
+        Sleep(millis);
+    }
+}
 #endif
 
 // Some players connect the decoder to our input and then leave the output
@@ -1651,6 +1693,9 @@ void Filter::onFlush(bool begin) {
 void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
     if (pipeline_)
         pipeline_->reset();
+#ifdef PF_RENDERER_MODE
+    hasBase_ = false;
+#endif
     if (output_)
         output_->forwardNewSegment(start, stop, rate);
 }
@@ -1663,6 +1708,7 @@ HRESULT Filter::Stop() {
         output_->endStream();
 #ifdef PF_RENDERER_MODE
     forwardState(State_Stopped);
+    pacing_ = false;
 #endif
     return S_OK;
 }
@@ -1673,6 +1719,7 @@ HRESULT Filter::Pause() {
         output_->beginStream();
 #ifdef PF_RENDERER_MODE
     forwardState(State_Paused);
+    pacing_ = false;
 #endif
     return S_OK;
 }
@@ -1683,6 +1730,8 @@ HRESULT Filter::Run(REFERENCE_TIME) {
         output_->beginStream();
 #ifdef PF_RENDERER_MODE
     forwardState(State_Running);
+    hasBase_ = false;
+    pacing_ = true;
 #endif
     return S_OK;
 }
