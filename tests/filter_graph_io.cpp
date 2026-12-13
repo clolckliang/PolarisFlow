@@ -556,12 +556,12 @@ std::vector<Byte> frame(int seed) {
     return out;
 }
 
-AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header) {
+AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667) {
     std::memset(&header, 0, sizeof(header));
     header.bmiHeader.biWidth = 320;
     header.bmiHeader.biHeight = 180;
     header.bmiHeader.biSizeImage = 320 * 180 * 3 / 2;
-    header.AvgTimePerFrame = 416667;
+    header.AvgTimePerFrame = average;
     AM_MEDIA_TYPE type{};
     type.majortype = MEDIATYPE_Video;
     type.subtype = MEDIASUBTYPE_NV12;
@@ -573,7 +573,7 @@ AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header) {
 
 // Builds one graph, pushes `count` frames and returns what the sink saw.
 Recorder runGraph(int count, bool passthrough, bool flushAfter,
-                  pfvr::FrcCounters *counters = nullptr) {
+                  pfvr::FrcCounters *counters = nullptr, REFERENCE_TIME average = 416667) {
     Recorder recorder;
     IGraphBuilder *graph = nullptr;
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
@@ -586,7 +586,7 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     check(graph->AddFilter(sink, L"sink"), "add sink");
 
     VIDEOINFOHEADER header{};
-    AM_MEDIA_TYPE type = mediaType(header);
+    AM_MEDIA_TYPE type = mediaType(header, average);
     IPin *output = nullptr;
     IPin *input = nullptr;
     IPin *sinkPin = nullptr;
@@ -705,6 +705,23 @@ void flushGraph() {
     // Three frames before the flush emit six slots; the three after emit eight.
     require(counters.framesIn == 6 && counters.framesOut == 14, "flush counters");
 }
+
+// 23.976 sources must keep their exact rational rate instead of rounding to 24.
+void fractionalRate() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    pfvr::FrcCounters counters{};
+    const auto recorder = runGraph(24, false, false, &counters, 417083);
+    require(counters.sourceNum == 24000 && counters.sourceDen == 1001,
+            "23.976 source rate is exact");
+    require(counters.targetNum == 60000 && counters.targetDen == 1001,
+            "59.94 target rate is exact");
+    require(recorder.records.size() == 60, "23.976 -> 59.94 emits 60 frames");
+    for (std::size_t i = 1; i < recorder.records.size(); ++i) {
+        const auto step = recorder.records[i].start - recorder.records[i - 1].start;
+        require(step == 166833 || step == 166834, "59.94 stamps are 1001/60000 apart");
+    }
+}
 } // namespace
 
 int main() {
@@ -712,6 +729,7 @@ int main() {
     passthroughGraph();
     interpolationGraph();
     flushGraph();
+    fractionalRate();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

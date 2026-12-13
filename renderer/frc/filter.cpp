@@ -61,7 +61,26 @@ bool parseFormat(const AM_MEDIA_TYPE *type, Format &out, Rate &source) {
         return false;
     }
     const double average = double(header->AvgTimePerFrame);
-    source = average > 0 ? Rate{int(std::lround(10000000.0 / average)), 1} : Rate{24, 1};
+    // Keep the common fractional rates exact instead of rounding to 24/30 fps.
+    static const struct {
+        double fps;
+        Rate rate;
+    } known[] = {
+        {24000.0 / 1001.0, {24000, 1001}}, {24, {24, 1}},   {25, {25, 1}},
+        {30000.0 / 1001.0, {30000, 1001}}, {30, {30, 1}},   {48, {48, 1}},
+        {50, {50, 1}},                     {60000.0 / 1001.0, {60000, 1001}}, {60, {60, 1}},
+    };
+    source = {24, 1};
+    if (average > 0) {
+        const double fps = 10000000.0 / average;
+        source = {int(std::lround(fps)), 1};
+        for (const auto &entry : known) {
+            if (std::abs(fps - entry.fps) < 0.01) {
+                source = entry.rate;
+                break;
+            }
+        }
+    }
     return true;
 }
 
@@ -853,10 +872,15 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
     source_ = source;
     if (source_.num <= 0)
         source_ = Rate{24, 1};
-    // 24/30 -> 60; faster sources double so the cadence stays inside 1..16x.
-    target_ = Rate{60, 1};
-    if (source_.num >= target_.num * 2)
-        target_ = Rate{source_.num * 2, 1};
+    // 24/30 and their NTSC variants go to 60/59.94; faster sources double so the
+    // cadence stays inside the 1..16x range Cadence supports.
+    const double fps = double(source_.num) / double(source_.den);
+    if (std::abs(fps - 24000.0 / 1001.0) < 0.01 || std::abs(fps - 30000.0 / 1001.0) < 0.01)
+        target_ = Rate{60000, 1001};
+    else if (fps >= 60)
+        target_ = Rate{int(std::lround(fps * 2)), 1};
+    else
+        target_ = Rate{60, 1};
     try {
         pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_, Mode::Balanced,
                                                     4, *matcher_);
