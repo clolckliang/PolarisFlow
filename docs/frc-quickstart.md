@@ -106,6 +106,8 @@ PotPlayer 的「全局滤镜优先权」只会把解码器接到外部滤镜的�
 .\tools\install_renderer.ps1 -Uninstall   # 还原原版 MPCVR
 ```
 
+两个安装脚本都支持 `-DryRun`：只打印将执行的备份/替换/注册动作，不改文件或注册表（`install_frc.ps1 -DryRun` 默认就是只检查，也可搭配 `-Register`/`-Unregister` 演练）。渲染器安装会在替换前确认原版存在并保留 `MpcVideoRenderer64.stock.ax`，替换或写注册表失败时自动用备份回滚；`-Uninstall` 在找不到备份且文件已是原版时会直接提示，不会报错。
+
 验证：`%TEMP%\PolarisFlowFRC-play.log` 出现
 
 ```

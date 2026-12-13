@@ -1,6 +1,7 @@
-﻿# PolarisFlowFRC.ax 安装、卸载与自检。
+# PolarisFlowFRC.ax 安装、卸载与自检。
 #
 #   .\tools\install_frc.ps1              # 只检查：文件、导出、注册状态、播放环境
+#   .\tools\install_frc.ps1 -DryRun      # 只打印注册/卸载计划，不改注册表
 #   .\tools\install_frc.ps1 -Register    # 注册（需要管理员 PowerShell）
 #   .\tools\install_frc.ps1 -Unregister  # 卸载（需要管理员 PowerShell）
 #
@@ -8,6 +9,7 @@
 param(
     [switch]$Register,
     [switch]$Unregister,
+    [switch]$DryRun,
     [string]$Path = ''
 )
 
@@ -155,12 +157,17 @@ function Install-Filter([string]$file) {
     }
     $hr = Invoke-ComEntry $file 'DllRegisterServer'
     if ($hr -ne 0) {
+        # 注册失败时尽量清掉可能写了一半的注册表项。
+        try { Invoke-ComEntry $file 'DllUnregisterServer' | Out-Null } catch { }
         $log = Get-InstallLog
         $detail = if ($log) { "`n$($log.tail -join "`n")" } else { '' }
         throw ("DllRegisterServer 返回 0x{0:X8}{1}" -f ($hr -band 0xffffffff), $detail)
     }
     $now = Get-InprocServer $frcId
-    if (-not $now) { throw '注册后仍找不到 CLSID，检查是否用管理员 PowerShell 运行、以及文件是否完整。' }
+    if (-not $now) {
+        try { Invoke-ComEntry $file 'DllUnregisterServer' | Out-Null } catch { }
+        throw '注册后仍找不到 CLSID，检查是否用管理员 PowerShell 运行、以及文件是否完整。'
+    }
     Write-Host ("已注册: {0}" -f $now) -ForegroundColor Green
     $log = Get-InstallLog
     if ($log) {
@@ -191,6 +198,18 @@ function Remove-Filter([string]$file) {
 
 $file = Find-Filter
 if ($Register -and $Unregister) { throw '不能同时注册和卸载。' }
+if ($DryRun) {
+    $existing = Get-InprocServer $frcId
+    if ($Register) {
+        Write-Host "试运行：将对 $file 调用 DllRegisterServer（当前 CLSID: $existing）"
+    } elseif ($Unregister) {
+        Write-Host "试运行：将对 $file 调用 DllUnregisterServer（当前 CLSID: $existing）"
+    } else {
+        Write-Host '试运行：仅检查，不修改注册表。'
+    }
+    Show-Status $file
+    return
+}
 if ($Register -or $Unregister) {
     if (-not (Test-Elevated)) {
         throw '注册与卸载需要管理员权限：请用「以管理员身份运行」打开 PowerShell 再执行。'
