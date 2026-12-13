@@ -1216,6 +1216,55 @@ void timestampRecovery() {
                 "new segment base is back-calculated, not inherited");
     }
 }
+
+// Third VFR strike switches the segment to passthrough; EOS must not append a
+// stale interpolated tail after the forwarded frame.
+void variableIntervalsFallback() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness h;
+    h.push(64, 0, true);
+    h.push(64, 1000000, true);
+    h.push(64, 2000000, true);
+    h.push(64, 3000000, true);
+    check(h.input->EndOfStream(), "eos after the VFR fallback");
+    require(!h.recorder.records.empty(), "fallback still delivers frames");
+    REFERENCE_TIME previous = -1;
+    for (const auto &record : h.recorder.records) {
+        require(record.start >= previous, "outputs stay ordered after the VFR fallback");
+        previous = record.start;
+    }
+}
+
+// A missing timestamp in the middle of a CFR segment must not be mistaken for
+// a break: the expected interval spans two source frames.
+void missingStampInsideSegment() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness h;
+    h.push(64, 0, true);
+    h.push(64, 0, false);
+    h.push(64, 833334, true);
+    require(!h.recorder.records.empty(), "frames delivered across a missing stamp");
+    require(h.recorder.records.front().start == 0, "base stays at the segment start");
+    require(h.recorder.records.size() >= 2, "cadence continues after a missing stamp");
+    require(h.recorder.records[1].start - h.recorder.records[0].start <= 200000,
+            "no gap reset for a single missing stamp");
+}
+
+// After the downstream rejects a frame, EOS must not flush another one.
+void eosAfterRejection() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness h;
+    h.pin->rejectAt = 1;
+    h.push(64, 0);
+    h.push(64, 416667);
+    require(h.counters().framesOut == 1, "only the accepted frame counted");
+    const std::size_t records = h.recorder.records.size();
+    check(h.input->EndOfStream(), "eos after a rejection");
+    require(h.recorder.records.size() == records, "EOS does not deliver after a rejection");
+}
 } // namespace
 
 int main() {
@@ -1232,6 +1281,9 @@ int main() {
     rejectionStopsSending();
     timingFormula();
     timestampRecovery();
+    variableIntervalsFallback();
+    missingStampInsideSegment();
+    eosAfterRejection();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

@@ -749,6 +749,7 @@ class Filter final : public IBaseFilter {
     REFERENCE_TIME baseTime_ = 0;
     bool baseKnown_ = false;
     long long segmentIndex_ = 0;
+    long long lastValidIndex_ = -1;
     REFERENCE_TIME lastPts_ = 0;
     bool lastPtsKnown_ = false;
     std::vector<std::pair<REFERENCE_TIME, Frame>> pending_;
@@ -1237,6 +1238,10 @@ SinkResult OutputPin::forward(IMediaSample *sample, std::uint64_t gen) {
             owner()->pace(start, gen);
     }
 #endif
+    // A flush may have happened while pace() waited; do not hand an old
+    // generation's sample to the downstream sink after it resumes.
+    if (owner()->cancelled(gen))
+        return SinkResult::Cancelled;
     sample->AddRef();
     const HRESULT hr = sink_->Receive(sample);
     trace().add(traceReceive, owner()->traceId(), hr);
@@ -1988,6 +1993,7 @@ void Filter::resetTimeline() {
     baseTime_ = 0;
     baseKnown_ = false;
     segmentIndex_ = 0;
+    lastValidIndex_ = -1;
     lastPts_ = 0;
     lastPtsKnown_ = false;
     pending_.clear();
@@ -2010,6 +2016,12 @@ void Filter::deliverBatch(std::vector<std::pair<REFERENCE_TIME, Frame>> &outputs
         const SinkResult result = output_->deliver(
             View(output.second.data(), output.second.size()), output.first, output.first + span,
             gen, preroll, discontinuity);
+        // Old-generation deliveries must not touch the new segment's flags or
+        // counters after a flush reset.
+        if (cancelled(gen)) {
+            ++cancelled_;
+            break;
+        }
         if (result == SinkResult::Delivered || result == SinkResult::Rejected) {
             firstOutput_ = false;
             gapPending_ = false;
@@ -2087,6 +2099,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         source = packed_.data();
     }
     std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
+    bool forwardSelf = false;
     {
         // The pipeline must not be reset while it is pushing, but delivery
         // (pacing and Receive) has to happen outside this lock so a flush can
@@ -2101,17 +2114,24 @@ HRESULT Filter::onSample(IMediaSample *sample) {
             // A large jump or a backwards stamp is a break: never interpolate
             // across it. Repeated small deviations fall back to passthrough.
             const REFERENCE_TIME delta = pts - lastPts_;
-            if (delta <= 0 || delta > period * 3 / 2 || delta < period / 2) {
+            // Account for frames whose timestamp was missing: the expected
+            // interval grows with the number of frames since the last valid
+            // stamp, so a single missing stamp is not a break.
+            const long long skipped = lastValidIndex_ >= 0 ? segmentIndex_ - lastValidIndex_ : 1;
+            const REFERENCE_TIME expected = period * (skipped > 0 ? skipped : 1);
+            if (delta <= 0 || delta > expected * 3 / 2 || delta < expected / 2) {
                 if (pipeline_)
                     pipeline_->reset();
                 // Re-anchor on this frame: slots restart at zero.
                 segmentIndex_ = 0;
+                lastValidIndex_ = -1;
                 baseKnown_ = false;
                 baseTime_ = 0;
                 pending_.clear();
                 gapPending_ = true;
                 if (++vfrStrikes_ >= 3 && !passthroughSegment_) {
                     passthroughSegment_ = true;
+                    forwardSelf = true;
                     noteEvent(L"source: variable frame intervals, passthrough for this segment");
                 }
             } else {
@@ -2121,6 +2141,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         if (hasTime) {
             lastPts_ = pts;
             lastPtsKnown_ = true;
+            lastValidIndex_ = segmentIndex_;
         }
         if (!baseKnown_ && hasTime) {
             // Back-calculate the segment base from the first valid stamp so
@@ -2134,7 +2155,7 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         auto emit = [&](const frc::Slot &slot, View frame) {
             if (baseKnown_) {
                 outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
-            } else if (pending_.size() < 240) {
+            } else if (pending_.size() < 32) {
                 pending_.emplace_back(slot.stamp, Frame(frame.begin(), frame.end()));
             } else {
                 baseDegraded_ = true;
@@ -2147,8 +2168,16 @@ HRESULT Filter::onSample(IMediaSample *sample) {
                 outputs.emplace_back(slot.stamp, Frame(frame.begin(), frame.end()));
             }
         };
-        pipeline_->push(View(source, std::size_t(format_.packed())), emit);
-        ++segmentIndex_;
+        if (!forwardSelf) {
+            pipeline_->push(View(source, std::size_t(format_.packed())), emit);
+            ++segmentIndex_;
+        }
+    }
+    if (forwardSelf) {
+        const SinkResult result = output_->forward(sample, gen);
+        count(result);
+        logProgress();
+        return result == SinkResult::Delivered ? S_OK : S_FALSE;
     }
     deliverBatch(outputs, gen, span);
     logProgress();
@@ -2160,12 +2189,12 @@ HRESULT Filter::onEndOfStream() {
     const std::uint64_t gen = generation_.load();
     const REFERENCE_TIME span = duration();
     std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
-    if (pipeline_ && enabled_ && !cancelled(gen)) {
+    if (pipeline_ && enabled_ && !cancelled(gen) && !stalled_.load() && !passthroughSegment_) {
         {
             std::lock_guard<std::mutex> lock(pipelineLock_);
             if (cancelled(gen))
                 return S_OK;
-            if (!baseKnown_ && !pending_.empty()) {
+            if (!baseKnown_) {
                 baseDegraded_ = true;
                 baseTime_ = 0;
                 baseKnown_ = true;
@@ -2205,7 +2234,6 @@ void Filter::onFlush(bool begin) {
 #ifdef PF_RENDERER_MODE
             hasBase_ = false;
             presentation_ = {};
-            pacing_ = false;
 #endif
         }
     } else {
