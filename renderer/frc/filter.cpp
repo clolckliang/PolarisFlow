@@ -215,6 +215,99 @@ class EmptyTypes final : public IEnumMediaTypes {
     }
 };
 
+AM_MEDIA_TYPE *cloneType(const AM_MEDIA_TYPE *type) {
+    if (!type)
+        return nullptr;
+    auto *copy = static_cast<AM_MEDIA_TYPE *>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
+    if (!copy)
+        return nullptr;
+    *copy = *type;
+    copy->pbFormat = nullptr;
+    copy->cbFormat = 0;
+    if (type->pbFormat && type->cbFormat) {
+        copy->pbFormat = static_cast<BYTE *>(CoTaskMemAlloc(type->cbFormat));
+        if (!copy->pbFormat) {
+            CoTaskMemFree(copy);
+            return nullptr;
+        }
+        std::memcpy(copy->pbFormat, type->pbFormat, type->cbFormat);
+        copy->cbFormat = type->cbFormat;
+    }
+    return copy;
+}
+
+void freeType(AM_MEDIA_TYPE *type) {
+    if (!type)
+        return;
+    if (type->pbFormat)
+        CoTaskMemFree(type->pbFormat);
+    CoTaskMemFree(type);
+}
+
+// Enumerates the type the filter already agreed on, so IGraphBuilder::Connect can
+// find a candidate instead of giving up on an empty list.
+class OneType final : public IEnumMediaTypes {
+    std::atomic<ULONG> refs_{1};
+    AM_MEDIA_TYPE *type_;
+    ULONG next_ = 0;
+    ~OneType() {
+        freeType(type_);
+    }
+
+  public:
+    explicit OneType(const AM_MEDIA_TYPE *type) : type_(cloneType(type)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IEnumMediaTypes)
+            return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG count, AM_MEDIA_TYPE **types, ULONG *fetched) override {
+        if (!types)
+            return E_POINTER;
+        if (fetched)
+            *fetched = 0;
+        if (next_ || count == 0)
+            return S_FALSE;
+        types[0] = cloneType(type_);
+        if (!types[0])
+            return E_OUTOFMEMORY;
+        if (fetched)
+            *fetched = 1;
+        next_ = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
+        next_ = count ? 1 : next_;
+        return count ? S_FALSE : S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        next_ = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumMediaTypes **out) override {
+        if (!out)
+            return E_POINTER;
+        auto *copy = new (std::nothrow) OneType(type_);
+        if (!copy)
+            return E_OUTOFMEMORY;
+        copy->next_ = next_;
+        *out = copy;
+        return S_OK;
+    }
+};
+
 class PinBase : public IPin {
   public:
     PinBase(Filter *owner, PIN_DIRECTION dir, const wchar_t *name)
@@ -269,6 +362,7 @@ class PinBase : public IPin {
 
     Filter *owner() const { return owner_; }
     IPin *peer() const { return peer_; }
+    const AM_MEDIA_TYPE *mediaType() const { return type_; }
     bool connected() const { return peer_ != nullptr; }
     void attach(IPin *peer, const AM_MEDIA_TYPE *type);
 
@@ -403,6 +497,10 @@ class Filter final : public IBaseFilter {
 
     InputPin *input() const { return input_; }
     OutputPin *output() const { return output_; }
+    const AM_MEDIA_TYPE *advertised() const {
+        const AM_MEDIA_TYPE *type = output_ ? output_->mediaType() : nullptr;
+        return type ? type : (input_ ? input_->mediaType() : nullptr);
+    }
 
   private:
     REFERENCE_TIME duration() const {
@@ -561,7 +659,13 @@ HRESULT PinBase::QueryId(LPWSTR *id) {
 HRESULT PinBase::EnumMediaTypes(IEnumMediaTypes **out) {
     if (!out)
         return E_POINTER;
-    *out = new (std::nothrow) EmptyTypes;
+    *out = nullptr;
+    const AM_MEDIA_TYPE *type = owner_->advertised();
+    if (!type) {
+        *out = new (std::nothrow) EmptyTypes;
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    *out = new (std::nothrow) OneType(type);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -603,9 +707,12 @@ HRESULT InputPin::connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) {
         return configured;
     }
     const HRESULT hr = other->ReceiveConnection(this, type);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        noteConnect(L"upstream ReceiveConnection", hr);
         return hr;
+    }
     attach(other, type);
+    noteEvent(L"connect: upstream ok");
     return S_OK;
 }
 

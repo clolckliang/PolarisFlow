@@ -597,6 +597,19 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     check(sink->FindPin(L"In", &sinkPin), "sink pin");
     check(graph->ConnectDirect(output, sinkPin, &type), "connect filter to sink");
 
+    // The graph builder may ask the output pin for candidate types.
+    IEnumMediaTypes *types = nullptr;
+    check(output->EnumMediaTypes(&types), "enumerate output types");
+    AM_MEDIA_TYPE *candidate = nullptr;
+    ULONG fetchedTypes = 0;
+    require(types->Next(1, &candidate, &fetchedTypes) == S_OK && fetchedTypes == 1,
+            "output enumerates the negotiated type");
+    require(candidate->subtype == MEDIASUBTYPE_NV12, "enumerated type is NV12");
+    if (candidate->pbFormat)
+        CoTaskMemFree(candidate->pbFormat);
+    CoTaskMemFree(candidate);
+    types->Release();
+
     UpstreamPin upstream;
     check(input->Connect(&upstream, &type), "connect upstream pin");
     IMemInputPin *memory = nullptr;
