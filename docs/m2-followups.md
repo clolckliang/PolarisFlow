@@ -102,3 +102,10 @@
 - **OSD-01 统计接口（已完成）**：保留 `IFrcStatus`，新增 `IFrcSnapshot`（`size/version/valid` + 单位明确的只读快照）；路径区分插帧/透传/P010 直通，计数、`pace` 晚点、内层 `IQualProp` 与帧率各有有效位；生产路径的音画差保持“未知”。设计与字段表见 [osd.md](osd.md)。
 - **测试**：`snapshotApi` 覆盖插帧路径、P010 直通（`bits=10` 且不显示插帧）、关闭插帧、过小 buffer；`filter_renderer` 验证渲染器模式的路径/计数与音画差未知。9/9 通过。
 - **后续**：OSD-02 常驻简版与播放链、OSD-03 同步页与导出、OSD-04 性能页、OSD-05 算法页，按任务清单逐项实现与验收。
+
+### OSD-02 常驻简版（预览/属性页部分完成）
+
+- 快照升级 v2：分辨率/步长/半径/后端；`renderer/frc/osd.hpp` 统一格式化“路径、格式、帧率、in/out/rejected、绘制、刷新率、late、A/V、半径”；未知值显示“—”。
+- 属性页读取 `IFrcSnapshot` 并追加四行摘要；`pf-preview` 在窗口底部保留 56 px 状态条，用 GDI 绘制同样四行。
+- 测试：`snapshotApi` 与 `filter_renderer` 覆盖 v2 字段；全套 9/9。
+- **未完成**：PotPlayer 浮层、字幕共存、跨屏 DPI、全屏/不可用回退；当前桌面会话下屏幕抓取挂起，状态条截图验收待可交互桌面。

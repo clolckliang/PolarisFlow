@@ -3,6 +3,7 @@
 #include "frc/filter.hpp"
 #include "frc/pipeline.hpp"
 #include "frc/timing.hpp"
+#include "frc/osd.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -1521,7 +1522,18 @@ class Page final : public IPropertyPage {
             status->Read(&counters);
             status->Release();
         }
-        wchar_t text[1024]{};
+        pfvr::FrcSnapshotV1 snapshot{};
+        snapshot.size = 0;
+        pfvr::IFrcSnapshot *snapshotStatus = nullptr;
+        if (owner_ &&
+            SUCCEEDED(owner_->QueryInterface(pfvr::frcSnapshotId,
+                                             reinterpret_cast<void **>(&snapshotStatus)))) {
+            snapshotStatus->Read(&snapshot);
+            snapshotStatus->Release();
+        }
+        pfvr::OsdText osd{};
+        pfvr::formatOsd(snapshot, counters, pfvr::osdDisplayHz(), osd);
+        wchar_t text[2048]{};
         StringCchPrintfW(
             text, 1024,
             L"PolarisFlow FRC\r\n\r\n"
@@ -1538,6 +1550,14 @@ class Page final : public IPropertyPage {
             static_cast<unsigned long long>(counters.framesIn),
             static_cast<unsigned long long>(counters.framesOut),
             static_cast<unsigned long long>(counters.dropped));
+        StringCchCatW(text, 2048, L"\r\n");
+        StringCchCatW(text, 2048, osd.lines[0]);
+        StringCchCatW(text, 2048, L"\r\n");
+        StringCchCatW(text, 2048, osd.lines[1]);
+        StringCchCatW(text, 2048, L"\r\n");
+        StringCchCatW(text, 2048, osd.lines[2]);
+        StringCchCatW(text, 2048, L"\r\n");
+        StringCchCatW(text, 2048, osd.lines[3]);
         window_ = CreateWindowExW(0, L"STATIC", text, WS_CHILD | SS_LEFT | SS_NOPREFIX, rect->left,
                                   rect->top, rect->right - rect->left, rect->bottom - rect->top,
                                   parent, nullptr, nullptr, nullptr);
@@ -1649,7 +1669,7 @@ HRESULT Filter::Read(pfvr::FrcSnapshotV1 *out) {
 
     pfvr::FrcSnapshotV1 snapshot{};
     snapshot.size = sizeof(pfvr::FrcSnapshotV1);
-    snapshot.version = 1;
+    snapshot.version = 2;
     snapshot.valid = pfvr::frcValidCounters;
     snapshot.framesIn = framesIn_.load();
     snapshot.framesOut = framesOut_.load();
@@ -1673,6 +1693,12 @@ HRESULT Filter::Read(pfvr::FrcSnapshotV1 *out) {
             snapshot.sourceDen = static_cast<std::uint32_t>(source_.den);
             snapshot.targetNum = static_cast<std::uint32_t>(target_.num);
             snapshot.targetDen = static_cast<std::uint32_t>(target_.den);
+            snapshot.width = static_cast<std::uint32_t>(format_.size.width);
+            snapshot.height = static_cast<std::uint32_t>(format_.size.height);
+            snapshot.stride = static_cast<std::uint32_t>(format_.stride);
+            snapshot.radius = static_cast<std::uint32_t>(radius_);
+            wcscpy_s(snapshot.backend, backend_.c_str());
+            snapshot.valid |= pfvr::frcValidBackend;
         }
     }
 #ifdef PF_RENDERER_MODE
@@ -2689,3 +2715,4 @@ HRESULT createPage(REFIID iid, void **out) {
     return hr;
 }
 } // namespace pfvr
+

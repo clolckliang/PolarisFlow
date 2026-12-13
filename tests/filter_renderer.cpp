@@ -245,11 +245,13 @@ int main() {
     const HRESULT snapshotHr = snapshot->Read(&data);
     snapshot->Release();
     check(snapshotHr, "read renderer snapshot");
-    require(data.version == 1, "snapshot version is 1");
+    require(data.version == 2, "snapshot version is 2");
     require((data.valid & pfvr::frcValidCounters) != 0, "snapshot counters valid");
     require((data.valid & pfvr::frcValidPath) != 0, "snapshot path valid");
     require(data.path == pfvr::frcPathInterpolated, "renderer reports interpolation");
     require(data.framesIn == 12, "renderer snapshot sees all frames");
+    require(data.width == 320 && data.height == 180, "renderer snapshot resolution");
+    require(data.backend[0] != 0, "renderer snapshot backend");
     require((data.valid & pfvr::frcValidAudioVideo) == 0, "audio/video offset stays unknown");
     std::printf("snapshot path=%u bits=%u drawn=%llu late_samples=%llu\n", data.path, data.bits,
                 static_cast<unsigned long long>(data.framesDrawn),
