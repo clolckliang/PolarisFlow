@@ -1694,15 +1694,26 @@ class Page final : public IPropertyPage {
     HWND window_ = nullptr;
     HWND overview_ = nullptr;
     HWND enabledBox_ = nullptr;
+    HWND radiusLabel_ = nullptr;
     HWND radiusBox_ = nullptr;
     HWND lockEnabled_ = nullptr;
     HWND lockRadius_ = nullptr;
     HWND statusText_ = nullptr;
+    HWND tabButtons_[6]{};
+    int activeTab_ = 0;
+    HWND diagSummary_ = nullptr;
+    HWND diagJson_ = nullptr;
+    HWND diagCsv_ = nullptr;
+    HWND enhanceNote_ = nullptr;
+    HWND osdNote_ = nullptr;
+    HWND presetNote_ = nullptr;
     pfvr::PageDraft *draft_ = nullptr;
     static LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
     void syncControls();
     void refreshPanel();
     void applyDraft();
+    void showTab(int index);
+    void exportDiagnostics(bool csv);
     ~Page() {
         Deactivate();
         SetObjects(0, nullptr);
@@ -1795,15 +1806,25 @@ class Page final : public IPropertyPage {
             control->Release();
         }
         const DWORD base = WS_CHILD | WS_VISIBLE;
-        overview_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 8,
-                                    width - 16, 120, window_, nullptr, nullptr, nullptr);
+        const wchar_t *tabTitles[6] = {L"Overview", L"Interpolation", L"Diagnostics",
+                                       L"Enhance",  L"OSD",           L"Presets"};
+        for (int tab = 0; tab < 6; ++tab) {
+            tabButtons_[tab] = CreateWindowExW(
+                0, L"BUTTON", tabTitles[tab], base | BS_PUSHBUTTON, 8 + tab * 82, 6, 80, 24,
+                window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(4000 + tab)), nullptr,
+                nullptr);
+            SendMessageW(tabButtons_[tab], WM_SETFONT,
+                         reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        }
+        overview_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 42,
+                                    width - 16, 150, window_, nullptr, nullptr, nullptr);
         enabledBox_ = CreateWindowExW(
-            0, L"BUTTON", L"Interpolation", base | BS_AUTOCHECKBOX, 8, 134, 150, 22, window_,
+            0, L"BUTTON", L"Interpolation", base | BS_AUTOCHECKBOX, 8, 52, 150, 22, window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(1001)), nullptr, nullptr);
-        CreateWindowExW(0, L"STATIC", L"Radius:", base, 170, 136, 50, 20, window_, nullptr,
-                        nullptr, nullptr);
+        radiusLabel_ = CreateWindowExW(0, L"STATIC", L"Radius:", base, 170, 54, 50, 20,
+                                       window_, nullptr, nullptr, nullptr);
         radiusBox_ = CreateWindowExW(
-            0, L"COMBOBOX", L"", base | CBS_DROPDOWNLIST, 222, 134, 60, 140, window_,
+            0, L"COMBOBOX", L"", base | CBS_DROPDOWNLIST, 222, 52, 60, 140, window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(1002)), nullptr, nullptr);
         for (int value = 1; value <= 8; ++value) {
             wchar_t item[8]{};
@@ -1811,29 +1832,61 @@ class Page final : public IPropertyPage {
             SendMessageW(radiusBox_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
         }
         lockRadius_ = CreateWindowExW(
-            0, L"BUTTON", L"Lock radius", base | BS_AUTOCHECKBOX, 300, 134, 110, 22, window_,
+            0, L"BUTTON", L"Lock radius", base | BS_AUTOCHECKBOX, 300, 52, 110, 22, window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(1004)), nullptr, nullptr);
         lockEnabled_ = CreateWindowExW(
-            0, L"BUTTON", L"Lock interpolation", base | BS_AUTOCHECKBOX, 8, 160, 150, 22, window_,
+            0, L"BUTTON", L"Lock interpolation", base | BS_AUTOCHECKBOX, 8, 80, 150, 22, window_,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(1003)), nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Apply", base | BS_PUSHBUTTON, 8, 192, 80, 26, window_,
+        CreateWindowExW(0, L"BUTTON", L"Apply", base | BS_PUSHBUTTON, 8, 214, 80, 26, window_,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(2001)), nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Cancel", base | BS_PUSHBUTTON, 96, 192, 80, 26, window_,
+        CreateWindowExW(0, L"BUTTON", L"Cancel", base | BS_PUSHBUTTON, 96, 214, 80, 26, window_,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(2002)), nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Defaults", base | BS_PUSHBUTTON, 184, 192, 90, 26,
+        CreateWindowExW(0, L"BUTTON", L"Defaults", base | BS_PUSHBUTTON, 184, 214, 90, 26,
                         window_,
                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(2003)), nullptr, nullptr);
-        statusText_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 226,
-                                      width - 16, 70, window_, nullptr, nullptr, nullptr);
-        for (HWND controlWindow : {overview_, enabledBox_, radiusBox_, lockEnabled_, lockRadius_,
-                                   statusText_})
+        statusText_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 250,
+                                      width - 16, 60, window_, nullptr, nullptr, nullptr);
+        diagSummary_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 42,
+                                       width - 16, 146, window_, nullptr, nullptr, nullptr);
+        diagJson_ = CreateWindowExW(
+            0, L"BUTTON", L"Export JSON", base | BS_PUSHBUTTON, 8, 194, 100, 24, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(3001)), nullptr, nullptr);
+        diagCsv_ = CreateWindowExW(
+            0, L"BUTTON", L"Export CSV", base | BS_PUSHBUTTON, 116, 194, 100, 24, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(3002)), nullptr, nullptr);
+        enhanceNote_ = CreateWindowExW(
+            0, L"STATIC",
+            L"Enhancement controls arrive with M7 (CfL / 4K / RAVU).\r\n"
+            L"No enhancement parameter is exposed yet; this tab stays read-only.",
+            base | SS_LEFT | SS_NOPREFIX, 8, 42, width - 16, 146, window_, nullptr, nullptr,
+            nullptr);
+        osdNote_ = CreateWindowExW(
+            0, L"STATIC",
+            L"OSD is controlled by the environment and hotkey:\r\n"
+            L"  POLARISFLOW_OSD=1 enables the overlay\r\n"
+            L"  POLARISFLOW_OSD_HOTKEY=<virtual key> (default F2)\r\n"
+            L"Diagnostics export never contains paths, titles or media data.",
+            base | SS_LEFT | SS_NOPREFIX, 8, 42, width - 16, 146, window_, nullptr, nullptr,
+            nullptr);
+        presetNote_ = CreateWindowExW(
+            0, L"STATIC",
+            L"Presets move to CP-03 (standalone panel, import/export).\r\n"
+            L"Saved values already persist across instances; source precedence is\r\n"
+            L"environment > saved file > defaults.",
+            base | SS_LEFT | SS_NOPREFIX, 8, 42, width - 16, 146, window_, nullptr, nullptr,
+            nullptr);
+        for (HWND controlWindow : {overview_, enabledBox_, radiusLabel_, radiusBox_, lockEnabled_,
+                                   lockRadius_,
+                                   statusText_, diagSummary_, enhanceNote_, osdNote_,
+                                   presetNote_})
             SendMessageW(controlWindow, WM_SETFONT,
                          reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
         for (HWND button : {GetDlgItem(window_, 2001), GetDlgItem(window_, 2002),
-                            GetDlgItem(window_, 2003)})
+                            GetDlgItem(window_, 2003), diagJson_, diagCsv_})
             SendMessageW(button, WM_SETFONT,
                          reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
         refreshPanel();
+        showTab(0);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Deactivate() override {
@@ -1880,6 +1933,18 @@ LRESULT CALLBACK Page::panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
         return DefWindowProcW(hwnd, message, wparam, lparam);
     if (message == WM_COMMAND) {
         const int id = LOWORD(wparam);
+        if (id >= 4000 && id < 4006) {
+            self->showTab(id - 4000);
+            return 0;
+        }
+        if (id == 3001) {
+            self->exportDiagnostics(false);
+            return 0;
+        }
+        if (id == 3002) {
+            self->exportDiagnostics(true);
+            return 0;
+        }
         if (id == 1001 && self->draft_) {
             self->draft_->setEnabled(SendMessageW(self->enabledBox_, BM_GETCHECK, 0, 0) ==
                                      BST_CHECKED);
@@ -2001,6 +2066,23 @@ void Page::refreshPanel() {
         static_cast<unsigned long long>(counters.framesOut),
         static_cast<unsigned long long>(counters.dropped), healthText);
     SetWindowTextW(overview_, text);
+    pfvr::IFrcDiag *diag = nullptr;
+    if (owner_ &&
+        SUCCEEDED(owner_->QueryInterface(pfvr::frcDiagId,
+                                         reinterpret_cast<void **>(&diag))) &&
+        diag) {
+        std::uint32_t segments = 0, total = 0, records = 0;
+        diag->GetTimeline(nullptr, 0, &segments, &total);
+        diag->GetRecordCount(&records);
+        diag->Release();
+        wchar_t summary[320]{};
+        swprintf_s(summary,
+                   L"Segments: %u   Anomaly/mark records: %u\r\n\r\n"
+                   L"Export writes a local JSON/CSV file. It never contains paths,\r\n"
+                   L"titles or decoded media data.",
+                   total, records);
+        SetWindowTextW(diagSummary_, summary);
+    }
     wchar_t statusLine[512]{};
     swprintf_s(statusLine, L"%ls%ls%ls", draft_->status(),
                draft_->validation().reason[0] ? L"  |  " : L"",
@@ -2013,6 +2095,80 @@ void Page::applyDraft() {
         return;
     draft_->Apply();
     refreshPanel();
+}
+
+void Page::showTab(int index) {
+    activeTab_ = index < 0 || index > 5 ? 0 : index;
+    for (int i = 0; i < 6; ++i)
+        if (tabButtons_[i])
+            EnableWindow(tabButtons_[i], i != activeTab_);
+    const auto show = [](HWND control, bool visible) {
+        if (control)
+            ShowWindow(control, visible ? SW_SHOW : SW_HIDE);
+    };
+    show(overview_, activeTab_ == 0);
+    const bool interpolation = activeTab_ == 1;
+    for (HWND control : {enabledBox_, radiusLabel_, radiusBox_, lockEnabled_, lockRadius_})
+        show(control, interpolation);
+    show(diagSummary_, activeTab_ == 2);
+    show(diagJson_, activeTab_ == 2);
+    show(diagCsv_, activeTab_ == 2);
+    show(enhanceNote_, activeTab_ == 3);
+    show(osdNote_, activeTab_ == 4);
+    show(presetNote_, activeTab_ == 5);
+}
+
+void Page::exportDiagnostics(bool csv) {
+    pfvr::IFrcDiag *diag = nullptr;
+    if (!owner_ ||
+        FAILED(owner_->QueryInterface(pfvr::frcDiagId,
+                                      reinterpret_cast<void **>(&diag))) ||
+        !diag) {
+        SetWindowTextW(statusText_, L"Diagnostics interface unavailable");
+        return;
+    }
+    const std::uint32_t format = csv ? 1 : 0;
+    std::uint32_t required = 0;
+    HRESULT hr = diag->GetTimelineText(format, nullptr, 0, &required);
+    if (SUCCEEDED(hr) && required) {
+        std::wstring text(required, L'\0');
+        hr = diag->GetTimelineText(format, text.data(), required, &required);
+        if (SUCCEEDED(hr)) {
+            if (required && text.size() >= required)
+                text.resize(required - 1);
+            wchar_t basePath[MAX_PATH]{};
+            GetEnvironmentVariableW(L"LOCALAPPDATA", basePath, MAX_PATH);
+            std::wstring directory = std::wstring(basePath) + L"\\PolarisFlow";
+            CreateDirectoryW(directory.c_str(), nullptr);
+            wchar_t file[MAX_PATH]{};
+            swprintf_s(file, L"%ls\\diag-page-%llu.%ls", directory.c_str(),
+                       static_cast<unsigned long long>(GetTickCount64()),
+                       csv ? L"csv" : L"json");
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0,
+                                                  nullptr, nullptr);
+            if (bytes > 1) {
+                std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, utf8.data(), bytes, nullptr,
+                                    nullptr);
+                HANDLE handle = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (handle != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    WriteFile(handle, utf8.data(), static_cast<DWORD>(utf8.size()), &written,
+                              nullptr);
+                    CloseHandle(handle);
+                    wchar_t status[320]{};
+                    swprintf_s(status, L"Exported %llu bytes to %ls",
+                               static_cast<unsigned long long>(written), file);
+                    SetWindowTextW(statusText_, status);
+                    diag->Release();
+                    return;
+                }
+            }
+        }
+    }
+    diag->Release();
+    SetWindowTextW(statusText_, L"Diagnostics export failed");
 }
 
 HRESULT Filter::QueryInterface(REFIID iid, void **out) {

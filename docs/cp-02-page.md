@@ -13,6 +13,14 @@
 
 ### 属性页窗口
 
+- 分页：Overview / Interpolation / Diagnostics / Enhance / OSD / Presets（按钮行切换；当前页按钮禁用）；
+  - **Overview**：运行概览；
+  - **Interpolation**：插帧开关、radius、锁定；
+  - **Diagnostics**：分段/记录计数 + 本地导出 JSON/CSV（`%LOCALAPPDATA%\PolarisFlow\diag-page-*.{json,csv}`，导出前 QI `IFrcDiag`，不含路径/片名/媒体数据）；
+  - **Enhance**：只读说明（M7 才有增强参数）；
+  - **OSD**：环境变量/热键说明；
+  - **Presets**：说明预设属于 CP-03，当前持久化已生效。
+
 - 从只读 `STATIC` 升级为容器窗口，包含：
   - 运行概览：revision、来源（default/saved/environment/control）、A/B 的 enabled/radius、后端、帧率、in/out/dropped、健康状态（含 FALLBACK 原因）；
   - 插帧开关、radius 下拉（1–8）、锁定插帧、锁定 radius；
@@ -37,7 +45,7 @@
 
 ## 尚未完成
 
-1. 分页/分组：增强、OSD、预设、诊断页签尚未加入（当前为单页）；
-2. GPU 后端下拉与“需要重连”确认流程尚未做成可选项；
-3. 预设导入导出、单项锁定的完整集合（mode/gpu）；
+1. GPU 后端下拉与“需要重连”确认流程尚未做成可选项；
+2. 增强页参数（等 M7）、OSD 页开关（OSD 仍由环境变量控制）、预设导入导出（CP-03）；
+3. mode/gpu 的单项锁定；
 4. 截图/视觉验收（当前桌面抓屏仍挂起）。
