@@ -46,6 +46,18 @@ int mvuLsad() {
     return std::max(0, value);
 }
 
+bool mvuLocal() {
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    return getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_FRC_MVU_LOCAL") == 0 &&
+           required && std::atoi(buffer) != 0;
+#else
+    const char *env = std::getenv("POLARISFLOW_FRC_MVU_LOCAL");
+    return env && std::atoi(env) != 0;
+#endif
+}
+
 int median3(int a, int b, int c) {
     return std::max(std::min(a, b), std::min(std::max(a, b), c));
 }
@@ -69,6 +81,8 @@ Field direction(Size s, View a, View b, Search grid) {
             const bool mvu = mvuSearch();
             int lambda = mvu ? mvuLambda() / (pel * pel) : 0;
             int px = 0, py = 0;
+            int cxs[3]{}, cys[3]{};
+            bool candidateKnown[3]{};
             if (mvu) {
                 if (by == 0) {
                     // MVU lets the median degenerate to the previous block on
@@ -76,6 +90,9 @@ Field direction(Size s, View a, View b, Search grid) {
                     if (bx > 0) {
                         px = result[bx - 1].x;
                         py = result[bx - 1].y;
+                        cxs[0] = px;
+                        cys[0] = py;
+                        candidateKnown[0] = true;
                     }
                     lambda = 0;
                 } else {
@@ -88,6 +105,9 @@ Field direction(Size s, View a, View b, Search grid) {
                         const Motion &neighbour = result[ny * cols + nx];
                         xs[slot] = neighbour.x;
                         ys[slot] = neighbour.y;
+                        cxs[slot] = neighbour.x;
+                        cys[slot] = neighbour.y;
+                        candidateKnown[slot] = true;
                     };
                     addNeighbour(bx - 1, by, 0);
                     addNeighbour(bx, by - 1, 1);
@@ -145,35 +165,67 @@ Field direction(Size s, View a, View b, Search grid) {
                     lambda = int(double(lambda) * scale * scale);
                 }
             }
+            const bool local = mvu && mvuLocal();
             Motion integerBest{0, 0, std::numeric_limits<int>::max()};
-            for (int dy = ymin; dy <= ymax; ++dy)
-                for (int dx = xmin; dx <= xmax; ++dx) {
-                    const Motion before = best;
-                    test(dx * pel, dy * pel);
-                    if (best.x != before.x || best.y != before.y || best.sad != before.sad)
-                        integerBest = best;
-                }
-            if (integerBest.sad == std::numeric_limits<int>::max())
-                integerBest = {0, 0, 0};
-            if (pel == 2) {
-                // On repeated patterns the integer winner may be far from a true subpixel pan.
-                auto refine = [&](Motion center) {
-                    for (int dy = std::max(2 * ymin, center.y - 1);
-                         dy <= std::min(2 * ymax, center.y + 1); ++dy)
-                        for (int dx = std::max(2 * xmin, center.x - 1);
-                             dx <= std::min(2 * xmax, center.x + 1); ++dx)
-                            if (dy != center.y || dx != center.x)
-                                test(dx, dy);
+            if (local) {
+                // MVU-style local search: predictors first, then a diamond
+                // expansion that halves its step, then a sub-pixel pass.
+                auto testClamped = [&](int dx, int dy) {
+                    test(std::clamp(dx, xmin * pel, xmax * pel),
+                         std::clamp(dy, ymin * pel, ymax * pel));
                 };
-                if (mvu) {
-                    refine(integerBest);
-                    if (integerBest.x || integerBest.y)
-                        refine({0, 0, 0});
-                    refine({px, py, 0});
-                } else if (best.sad > 0) {
-                    refine(best);
-                    if (best.x || best.y)
-                        refine({0, 0, 0});
+                testClamped(0, 0);
+                testClamped(px, py);
+                for (int i = 0; i < 3; ++i)
+                    if (candidateKnown[i])
+                        testClamped(cxs[i], cys[i]);
+                static constexpr int dirs[8][2] = {{1, 0},  {-1, 0}, {0, 1},  {0, -1},
+                                                   {1, 1},  {1, -1}, {-1, 1}, {-1, -1}};
+                int step = grid.radius;
+                for (int iteration = 0; iteration < 64 && step >= 1; ++iteration) {
+                    const int cx = best.x, cy = best.y;
+                    for (const auto &dir : dirs)
+                        testClamped(cx + dir[0] * step * pel, cy + dir[1] * step * pel);
+                    if (best.x == cx && best.y == cy)
+                        step /= 2;
+                }
+                if (pel == 2) {
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            if (dx || dy)
+                                testClamped(best.x + dx, best.y + dy);
+                }
+            } else {
+                for (int dy = ymin; dy <= ymax; ++dy)
+                    for (int dx = xmin; dx <= xmax; ++dx) {
+                        const Motion before = best;
+                        test(dx * pel, dy * pel);
+                        if (best.x != before.x || best.y != before.y ||
+                            best.sad != before.sad)
+                            integerBest = best;
+                    }
+                if (integerBest.sad == std::numeric_limits<int>::max())
+                    integerBest = {0, 0, 0};
+                if (pel == 2) {
+                    // On repeated patterns the integer winner may be far from a true subpixel pan.
+                    auto refine = [&](Motion center) {
+                        for (int dy = std::max(2 * ymin, center.y - 1);
+                             dy <= std::min(2 * ymax, center.y + 1); ++dy)
+                            for (int dx = std::max(2 * xmin, center.x - 1);
+                                 dx <= std::min(2 * xmax, center.x + 1); ++dx)
+                                if (dy != center.y || dx != center.x)
+                                    test(dx, dy);
+                    };
+                    if (mvu) {
+                        refine(integerBest);
+                        if (integerBest.x || integerBest.y)
+                            refine({0, 0, 0});
+                        refine({px, py, 0});
+                    } else if (best.sad > 0) {
+                        refine(best);
+                        if (best.x || best.y)
+                            refine({0, 0, 0});
+                    }
                 }
             }
             result.push_back(best);
