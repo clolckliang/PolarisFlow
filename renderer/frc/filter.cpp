@@ -2738,6 +2738,54 @@ void Filter::startChannel() {
             } else if (request.command == pfvr::channelCancel) {
                 Cancel(request.previewId);
                 response.status = 0;
+            } else if (request.command == pfvr::channelGetDiag) {
+                std::uint32_t count = 0, total = 0, records = 0;
+                GetTimeline(nullptr, 0, &count, &total);
+                GetRecordCount(&records);
+                response.segments = total;
+                response.records = records;
+                response.status = 0;
+            } else if (request.command == pfvr::channelExportDiag) {
+                const std::uint32_t format = request.format == 1 ? 1 : 0;
+                std::uint32_t required = 0;
+                std::wstring text;
+                if (SUCCEEDED(GetTimelineText(format, nullptr, 0, &required)) && required) {
+                    text.resize(required);
+                    if (SUCCEEDED(GetTimelineText(format, text.data(), required, &required))) {
+                        if (required && text.size() >= required)
+                            text.resize(required - 1);
+                    } else {
+                        text.clear();
+                    }
+                }
+                if (!text.empty()) {
+                    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0,
+                                                          nullptr, nullptr);
+                    if (bytes > 1) {
+                        std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+                        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, utf8.data(), bytes,
+                                            nullptr, nullptr);
+                        std::wstring directory;
+                        if (const wchar_t *overrideDir = _wgetenv(L"POLARISFLOW_DIAG_DIR");
+                            overrideDir && *overrideDir)
+                            directory = overrideDir;
+                        else {
+                            wchar_t base[MAX_PATH]{};
+                            GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+                            directory = std::wstring(base) + L"\\PolarisFlow";
+                        }
+                        wchar_t file[MAX_PATH]{};
+                        swprintf_s(file, L"%ls\\diag-channel-%llu.%ls", directory.c_str(),
+                                   static_cast<unsigned long long>(GetTickCount64()),
+                                   format == 1 ? L"csv" : L"json");
+                        if (pfvr::writeFileAtomic(file, utf8.data(), utf8.size())) {
+                            wcscpy_s(response.path, file);
+                            response.status = 0;
+                        } else {
+                            response.status = 1;
+                        }
+                    }
+                }
             } else {
                 response.status = 1;
             }

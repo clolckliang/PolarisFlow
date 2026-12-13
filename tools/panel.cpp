@@ -162,16 +162,20 @@ void refreshStatus() {
         setStatus(L"Channel query failed.");
         return;
     }
+    pfvr::ChannelResponse diagnostics{};
+    session.diagnostics(diagnostics);
     SendMessageW(panel->radius, CB_SETCURSEL, active.active.config.radius - 1, 0);
     wchar_t text[640]{};
     swprintf_s(text,
                L"revision %u   source %u\r\n"
                L"enabled %u   radius %u   gpu %u\r\n"
                L"health: fallback=%u failures=%u\r\n"
-               L"osd: enabled=%u visible=%u hotkey=%ls",
+               L"osd: enabled=%u visible=%u hotkey=%ls\r\n"
+               L"diag: segments=%u records=%u",
                active.active.revision, active.active.source, active.active.config.enabled,
                active.active.config.radius, active.active.config.gpu, health.health.fallbackActive,
-               health.health.synthesisFailures, osd.osd.enabled, osd.osd.visible, osd.osd.hotkey);
+               health.health.synthesisFailures, osd.osd.enabled, osd.osd.visible, osd.osd.hotkey,
+               diagnostics.segments, diagnostics.records);
     setStatus(text);
 }
 
@@ -231,6 +235,26 @@ void applyRadius() {
     refreshStatus();
 }
 
+void exportDiagnostics(std::uint32_t format) {
+    if (!panel || !panel->selected) {
+        setStatus(L"Select a running instance first.");
+        return;
+    }
+    pfvr::ChannelSession session;
+    if (!session.open(panel->pid, panel->instanceId)) {
+        setStatus(L"Channel unavailable.");
+        return;
+    }
+    pfvr::ChannelResponse response{};
+    if (!session.exportDiagnostics(format, response)) {
+        setStatus(L"Diagnostics export failed.");
+        return;
+    }
+    wchar_t text[420]{};
+    swprintf_s(text, L"Exported diagnostics to %ls", response.path);
+    setStatus(text);
+}
+
 LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case WM_CREATE: {
@@ -266,6 +290,12 @@ LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
                         nullptr);
         CreateWindowExW(0, L"BUTTON", L"Import preset", base | BS_PUSHBUTTON, 454, 304, 120, 26,
                         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(106)), instance,
+                        nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Export diag JSON", base | BS_PUSHBUTTON, 324, 340, 130,
+                        26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(107)), instance,
+                        nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Export diag CSV", base | BS_PUSHBUTTON, 464, 340, 130, 26,
+                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(108)), instance,
                         nullptr);
         SetTimer(hwnd, 1, 1000, nullptr);
         refreshInstances();
@@ -303,6 +333,12 @@ LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
                           ? L"Preset imported. It applies to the next launch."
                           : L"Invalid preset; the saved config was not changed.");
             return 0;
+        case 107:
+            exportDiagnostics(0);
+            return 0;
+        case 108:
+            exportDiagnostics(1);
+            return 0;
         default:
             return 0;
         }
@@ -339,7 +375,7 @@ int runPanel(bool selftest) {
     }
     if (selftest) {
         bool ok = true;
-        for (int id : {100, 101, 102, 103, 104, 105, 106})
+        for (int id : {100, 101, 102, 103, 104, 105, 106, 107, 108})
             ok = ok && GetDlgItem(window, id) != nullptr;
         SendMessageW(window, WM_COMMAND, 101, 0);
         DestroyWindow(window);

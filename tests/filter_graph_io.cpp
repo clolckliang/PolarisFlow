@@ -2038,6 +2038,8 @@ void controlChannel() {
     std::uint64_t instanceId = 0;
     {
         Harness harness;
+        harness.push(64, 0);
+        harness.push(64, 416667);
         pfvr::IFrcControl *control = nullptr;
         check(harness.filter->QueryInterface(pfvr::frcControlId,
                                              reinterpret_cast<void **>(&control)),
@@ -2057,6 +2059,44 @@ void controlChannel() {
         require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetOsd, response) &&
                     response.status == 0 && response.osd.enabled == 0,
                 "channel answers GetOsdState");
+        require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetDiag, response) &&
+                    response.status == 0 && response.segments >= 1,
+                "channel answers diagnostic counts");
+        pfvr::ChannelSession session;
+        require(session.open(pid, instanceId), "diagnostic session opens");
+        pfvr::ChannelResponse exported{};
+        require(session.exportDiagnostics(0, exported) && exported.path[0] != 0,
+                "channel exports JSON diagnostics");
+        require(GetFileAttributesW(exported.path) != INVALID_FILE_ATTRIBUTES,
+                "diagnostic JSON file exists");
+        {
+            HANDLE file = CreateFileW(exported.path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            char text[4096]{};
+            DWORD read = 0;
+            const BOOL ok = file != INVALID_HANDLE_VALUE &&
+                            ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
+            if (file != INVALID_HANDLE_VALUE)
+                CloseHandle(file);
+            require(ok && strstr(text, "segments") != nullptr,
+                    "diagnostic JSON contains segments");
+        }
+        DeleteFileW(exported.path);
+        require(session.exportDiagnostics(1, exported) && exported.path[0] != 0,
+                "channel exports CSV diagnostics");
+        {
+            HANDLE file = CreateFileW(exported.path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            char text[4096]{};
+            DWORD read = 0;
+            const BOOL ok = file != INVALID_HANDLE_VALUE &&
+                            ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
+            if (file != INVALID_HANDLE_VALUE)
+                CloseHandle(file);
+            require(ok && strstr(text, "start_ms") != nullptr, "diagnostic CSV has a header");
+        }
+        DeleteFileW(exported.path);
+        session.close();
         require(pfvr::channelQuery(pid, instanceId, 99, response) && response.status != 0,
                 "unknown channel command is rejected");
         control->Release();
@@ -2137,6 +2177,7 @@ int main() {
     DeleteFileW(L"pf-config-test.bin");
     _putenv_s("POLARISFLOW_INSTANCE_DIR", "pf-instances-test");
     clearDirectory(L"pf-instances-test");
+    _putenv_s("POLARISFLOW_DIAG_DIR", ".");
     passthroughGraph();
     interpolationGraph();
     flushGraph();

@@ -16,7 +16,7 @@ namespace pfvr {
 // the same transaction as IFrcControl (BeginPreview/Apply/Cancel); previews
 // created on a connection are cancelled when that connection closes.
 constexpr std::uint32_t channelMagic = 0x50464350; // PFCP
-constexpr std::uint32_t channelVersion = 2;
+constexpr std::uint32_t channelVersion = 3;
 enum ChannelCommand : std::uint32_t {
     channelGetActive = 1,
     channelGetHealth = 2,
@@ -24,6 +24,8 @@ enum ChannelCommand : std::uint32_t {
     channelBeginPreview = 4,
     channelApply = 5,
     channelCancel = 6,
+    channelGetDiag = 7,
+    channelExportDiag = 8,
 };
 struct ChannelRequest {
     std::uint32_t magic = channelMagic;
@@ -35,7 +37,7 @@ struct ChannelRequest {
     std::uint32_t mode = 0;
     std::uint32_t radius = 0;
     std::uint32_t gpu = 0;
-    std::uint32_t reserved = 0;
+    std::uint32_t format = 0; // 0 JSON, 1 CSV for channelExportDiag
 };
 struct ChannelResponse {
     std::uint32_t magic = channelMagic;
@@ -43,11 +45,14 @@ struct ChannelResponse {
     std::uint32_t command = 0;
     std::uint32_t status = 1; // 0 = ok
     std::uint32_t previewId = 0;
+    std::uint32_t segments = 0;
+    std::uint32_t records = 0;
     FrcActiveV1 active{};
     FrcHealthV1 health{};
     FrcOsdStateV1 osd{};
     FrcValidationV1 validation{};
     FrcApplyV1 apply{};
+    wchar_t path[260] = L"";
 };
 
 inline std::wstring channelName(std::uint32_t pid, std::uint64_t instanceId) {
@@ -147,6 +152,17 @@ class ChannelSession {
         return call(request, response) && response.status == 0;
     }
 
+    bool diagnostics(ChannelResponse &response) {
+        return query(channelGetDiag, response) && response.status == 0;
+    }
+
+    bool exportDiagnostics(std::uint32_t format, ChannelResponse &response) {
+        ChannelRequest request{};
+        request.command = channelExportDiag;
+        request.format = format;
+        return call(request, response) && response.status == 0;
+    }
+
   private:
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
 };
@@ -157,6 +173,14 @@ inline bool channelQuery(std::uint32_t pid, std::uint64_t instanceId, std::uint3
     if (!session.open(pid, instanceId))
         return false;
     return session.query(command, response);
+}
+
+inline bool channelExportDiagnostics(std::uint32_t pid, std::uint64_t instanceId,
+                                     std::uint32_t format, ChannelResponse &response) {
+    ChannelSession session;
+    if (!session.open(pid, instanceId))
+        return false;
+    return session.exportDiagnostics(format, response);
 }
 
 class ChannelServer {
