@@ -13,6 +13,7 @@
 #include <dshow.h>
 #include <string>
 #include <fstream>
+#include <vector>
 #include <windows.h>
 
 namespace {
@@ -251,6 +252,213 @@ bool writeUtf8(const std::wstring &path, const std::wstring &text) {
     file.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
     return file.good();
 }
+
+constexpr int diagExportJsonId = 101;
+constexpr int diagExportCsvId = 102;
+
+struct DiagWindowState {
+    HWND hwnd = nullptr;
+    pfvr::IFrcDiag *diag = nullptr;
+    std::wstring prefix;
+    std::wstring status;
+};
+DiagWindowState *g_diagWindow = nullptr;
+
+std::wstring diagText(pfvr::IFrcDiag *diag, std::uint32_t format, int record) {
+    if (!diag)
+        return L"";
+    std::uint32_t required = 0;
+    HRESULT hr = record >= 0
+                     ? diag->GetRecordText(static_cast<std::uint32_t>(record), format, nullptr, 0,
+                                           &required)
+                     : diag->GetTimelineText(format, nullptr, 0, &required);
+    if (FAILED(hr) || !required)
+        return L"";
+    std::wstring text(required, L'\0');
+    hr = record >= 0
+             ? diag->GetRecordText(static_cast<std::uint32_t>(record), format, text.data(),
+                                   required, &required)
+             : diag->GetTimelineText(format, text.data(), required, &required);
+    if (FAILED(hr))
+        return L"";
+    if (required && text.size() >= required)
+        text.resize(required - 1);
+    return text;
+}
+
+void exportDiagWindow(bool csv) {
+    if (!g_diagWindow || !g_diagWindow->diag)
+        return;
+    const std::uint32_t format = csv ? 1 : 0;
+    const std::wstring suffix = csv ? L".csv" : L".json";
+    const bool timelineOk =
+        writeUtf8(g_diagWindow->prefix + L"-window-timeline" + suffix,
+                  diagText(g_diagWindow->diag, format, -1));
+
+    std::uint32_t records = 0;
+    g_diagWindow->diag->GetRecordCount(&records);
+    std::wstring joined;
+    if (csv) {
+        joined = L"index,reason,t0_ms,t1_ms,events\n";
+        for (std::uint32_t i = 0; i < records; ++i) {
+            pfvr::FrcRecordInfoV1 info{};
+            if (FAILED(g_diagWindow->diag->GetRecordInfo(i, &info)))
+                continue;
+            wchar_t line[160]{};
+            swprintf_s(line, L"%u,%u,%llu,%llu,%u\n", i, info.reason,
+                       static_cast<unsigned long long>(info.t0Ms),
+                       static_cast<unsigned long long>(info.t1Ms), info.events);
+            joined += line;
+        }
+    } else {
+        joined = L"{\"records\":[";
+        for (std::uint32_t i = 0; i < records; ++i) {
+            if (i)
+                joined += L",";
+            joined += diagText(g_diagWindow->diag, 0, static_cast<int>(i));
+        }
+        joined += L"]}";
+    }
+    const bool recordsOk = writeUtf8(g_diagWindow->prefix + L"-window-records" + suffix, joined);
+    g_diagWindow->status = timelineOk && recordsOk ? L"exported" : L"export failed";
+    InvalidateRect(g_diagWindow->hwnd, nullptr, TRUE);
+}
+
+LRESULT CALLBACK diagWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+    case WM_TIMER:
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wparam) == diagExportJsonId)
+            exportDiagWindow(false);
+        else if (LOWORD(wparam) == diagExportCsvId)
+            exportDiagWindow(true);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_diagWindow)
+            g_diagWindow->hwnd = nullptr;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(20, 20, 20));
+        if (!g_diagWindow || !g_diagWindow->diag) {
+            const wchar_t empty[] = L"no diagnostics source";
+            TextOutW(dc, 16, 16, empty, static_cast<int>(wcslen(empty)));
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        std::uint32_t count = 0, total = 0;
+        g_diagWindow->diag->GetTimeline(nullptr, 0, &count, &total);
+        std::vector<pfvr::FrcSegmentV1> segments(total);
+        g_diagWindow->diag->GetTimeline(segments.data(), total, &count, &total);
+        const std::wstring header = L"PolarisFlow diagnostics   segments=" +
+                                    std::to_wstring(total) + L"   " + g_diagWindow->status;
+        TextOutW(dc, 16, 8, header.c_str(), static_cast<int>(header.size()));
+
+        RECT bar{16, 32, client.right - 16, 104};
+        FrameRect(dc, &bar, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+        std::uint64_t first = 0, last = 0;
+        for (const auto &segment : segments) {
+            if (!first || segment.startQpcMs < first)
+                first = segment.startQpcMs;
+            const std::uint64_t end = segment.endQpcMs ? segment.endQpcMs
+                                                       : segment.startQpcMs + 10000;
+            if (end > last)
+                last = end;
+        }
+        if (last <= first)
+            last = first + 10000;
+        const auto mapX = [&](std::uint64_t value) -> int {
+            const double ratio = double(value - first) / double(last - first);
+            return bar.left + 2 + static_cast<int>(ratio * (bar.right - bar.left - 4));
+        };
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const auto &segment = segments[i];
+            RECT block{mapX(segment.startQpcMs), bar.top + 6,
+                       mapX(segment.endQpcMs ? segment.endQpcMs : last), bar.bottom - 6};
+            if (block.right <= block.left)
+                block.right = block.left + 2;
+            const COLORREF colour = segment.flags == 0 ? RGB(90, 170, 90) : RGB(90, 130, 210);
+            HBRUSH brush = CreateSolidBrush(colour);
+            FillRect(dc, &block, brush);
+            DeleteObject(brush);
+        }
+        std::uint32_t records = 0;
+        g_diagWindow->diag->GetRecordCount(&records);
+        int textY = bar.bottom + 10;
+        for (std::uint32_t i = 0; i < records && i < 8; ++i) {
+            pfvr::FrcRecordInfoV1 info{};
+            if (FAILED(g_diagWindow->diag->GetRecordInfo(i, &info)))
+                continue;
+            RECT span{mapX(info.t0Ms), bar.top + 2, mapX(info.t1Ms), bar.bottom - 2};
+            if (span.right <= span.left)
+                span.right = span.left + 2;
+            FrameRect(dc, &span, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+            const std::wstring line = L"rec" + std::to_wstring(i) + L"  reason=" +
+                                      std::to_wstring(info.reason) + L"  " +
+                                      std::to_wstring(info.t1Ms - info.t0Ms) + L" ms  events=" +
+                                      std::to_wstring(info.events);
+            TextOutW(dc, 16, textY, line.c_str(), static_cast<int>(line.size()));
+            textY += 18;
+        }
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    default:
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+}
+
+HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, const std::wstring &prefix) {
+    static bool registered = false;
+    constexpr wchar_t className[] = L"PolarisFlowDiagWindow";
+    if (!registered) {
+        WNDCLASSEXW cls{};
+        cls.cbSize = sizeof(cls);
+        cls.lpfnWndProc = diagWindowProc;
+        cls.hInstance = GetModuleHandleW(nullptr);
+        cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+        cls.lpszClassName = className;
+        if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            return nullptr;
+        registered = true;
+    }
+    delete g_diagWindow;
+    g_diagWindow = new DiagWindowState;
+    g_diagWindow->diag = diag;
+    g_diagWindow->prefix = prefix;
+    g_diagWindow->status = L"ready";
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, className, L"PolarisFlow diagnostics",
+                                WS_OVERLAPPEDWINDOW, 80, 80, 900, 360, owner, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    if (!hwnd) {
+        delete g_diagWindow;
+        g_diagWindow = nullptr;
+        return nullptr;
+    }
+    g_diagWindow->hwnd = hwnd;
+    CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 280,
+                    140, 30, hwnd,
+                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagExportJsonId)),
+                    GetModuleHandleW(nullptr), nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Export CSV", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 168, 280,
+                    140, 30, hwnd,
+                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagExportCsvId)),
+                    GetModuleHandleW(nullptr), nullptr);
+    SetTimer(hwnd, 1, 500, nullptr);
+    ShowWindow(hwnd, SW_SHOW);
+    return hwnd;
+}
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
@@ -262,6 +470,7 @@ int wmain(int argc, wchar_t **argv) {
     bool overlayEnabled = false;
     bool overlaySelftest = false;
     std::wstring diagExport;
+    bool diagWindowEnabled = false;
     double seekTo = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -281,6 +490,8 @@ int wmain(int argc, wchar_t **argv) {
             overlaySelftest = true;
         else if (arg == L"--diag-export" && i + 1 < argc)
             diagExport = argv[++i];
+        else if (arg == L"--diag-window")
+            diagWindowEnabled = true;
         else if (arg == L"--seek" && i + 1 < argc)
             seekTo = _wtof(argv[++i]);
         else if (arg.rfind(L"--", 0) != 0)
@@ -419,6 +630,14 @@ int wmain(int argc, wchar_t **argv) {
     renderer->QueryInterface(pfvr::frcStatusId, reinterpret_cast<void **>(&status));
     pfvr::IFrcSnapshot *snapshotStatus = nullptr;
     renderer->QueryInterface(pfvr::frcSnapshotId, reinterpret_cast<void **>(&snapshotStatus));
+    pfvr::IFrcDiag *diagStatus = nullptr;
+    renderer->QueryInterface(pfvr::frcDiagId, reinterpret_cast<void **>(&diagStatus));
+    HWND diagWindow = nullptr;
+    if (diagWindowEnabled)
+        diagWindow = createDiagWindow(window, diagStatus,
+                                      diagExport.empty() ? L"diag" : diagExport);
+    if (diagWindowEnabled)
+        std::wprintf(L"diag window=%p\n", diagWindow);
 
     const DWORD start = GetTickCount();
     int tick = 0;
@@ -497,6 +716,9 @@ int wmain(int argc, wchar_t **argv) {
                     diag->Release();
                 }
             }
+            if (diagWindow && !diagExport.empty() && (tick == 3 || tick == 4))
+                SendMessageW(diagWindow, WM_COMMAND,
+                             tick == 3 ? diagExportJsonId : diagExportCsvId, 0);
             if (tick == 3) {
                 if (snapshot(window, L"preview.bmp"))
                     std::puts("snapshot saved");
@@ -536,6 +758,13 @@ int wmain(int argc, wchar_t **argv) {
             diag->Release();
         }
     }
+
+    if (diagWindow)
+        DestroyWindow(diagWindow);
+    if (diagStatus)
+        diagStatus->Release();
+    delete g_diagWindow;
+    g_diagWindow = nullptr;
 
     if (control)
         control->Stop();

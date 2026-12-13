@@ -721,6 +721,8 @@ class Filter final : public IBaseFilter,
                                               std::uint32_t chars,
                                               std::uint32_t *required) override;
     HRESULT STDMETHODCALLTYPE GetRecordCount(std::uint32_t *count) override;
+    HRESULT STDMETHODCALLTYPE GetRecordInfo(std::uint32_t index,
+                                            pfvr::FrcRecordInfoV1 *info) override;
     HRESULT STDMETHODCALLTYPE GetRecordText(std::uint32_t index, std::uint32_t format,
                                             wchar_t *buffer, std::uint32_t chars,
                                             std::uint32_t *required) override;
@@ -1968,6 +1970,27 @@ HRESULT Filter::GetRecordCount(std::uint32_t *count) {
     if (diagCapture_ && now > diagCaptureEnd_)
         diagFinalizeLocked(now);
     *count = static_cast<std::uint32_t>(diagRecords_.size());
+    return S_OK;
+}
+
+HRESULT Filter::GetRecordInfo(std::uint32_t index, pfvr::FrcRecordInfoV1 *info) {
+    if (!info)
+        return E_POINTER;
+    const std::uint64_t now = diagNowMs();
+    std::lock_guard<std::mutex> lock(diagLock_);
+    if (diagCapture_ && now > diagCaptureEnd_)
+        diagFinalizeLocked(now);
+    if (index >= diagRecords_.size())
+        return E_INVALIDARG;
+    const DiagRecord &record = diagRecords_[index];
+    pfvr::FrcRecordInfoV1 out{};
+    out.size = sizeof(out);
+    out.version = 1;
+    out.reason = record.reason;
+    out.events = static_cast<std::uint32_t>(record.events.size());
+    out.t0Ms = record.t0;
+    out.t1Ms = record.t1;
+    *info = out;
     return S_OK;
 }
 

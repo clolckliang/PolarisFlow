@@ -96,6 +96,13 @@ struct FrcSegmentV1 {
 };
 inline constexpr GUID frcDiagId = {
     0x7c93a2d5, 0x4b18, 0x4f77, {0x8d, 0x31, 0x6a, 0x2e, 0xc4, 0x59, 0x10, 0x83}};
+struct FrcRecordInfoV1 {
+    std::uint32_t size = sizeof(FrcRecordInfoV1);
+    std::uint32_t version = 1;
+    std::uint32_t reason = 0;
+    std::uint32_t events = 0;
+    std::uint64_t t0Ms = 0, t1Ms = 0;
+};
 struct IFrcDiag : IUnknown {
     // Copy up to capacity segments; count = written, total = available.
     virtual HRESULT STDMETHODCALLTYPE GetTimeline(FrcSegmentV1 *segments, std::uint32_t capacity,
@@ -106,6 +113,8 @@ struct IFrcDiag : IUnknown {
                                                       std::uint32_t chars,
                                                       std::uint32_t *required) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetRecordCount(std::uint32_t *count) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRecordInfo(std::uint32_t index,
+                                                    FrcRecordInfoV1 *info) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetRecordText(std::uint32_t index, std::uint32_t format,
                                                     wchar_t *buffer, std::uint32_t chars,
                                                     std::uint32_t *required) = 0;

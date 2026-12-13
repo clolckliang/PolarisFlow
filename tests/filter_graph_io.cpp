@@ -1364,6 +1364,10 @@ void diagnosticsApi() {
     std::uint32_t records = 0;
     check(diag->GetRecordCount(&records), "record count");
     require(records >= 1, "manual mark creates a record immediately");
+    pfvr::FrcRecordInfoV1 info{};
+    check(diag->GetRecordInfo(0, &info), "record info");
+    require(info.reason == 9 && info.events >= 1 && info.t1Ms > info.t0Ms,
+            "record info describes the mark window");
     std::uint32_t recordRequired = 0;
     check(diag->GetRecordText(0, 0, nullptr, 0, &recordRequired), "record json size");
     std::wstring record(recordRequired, L'\0');
