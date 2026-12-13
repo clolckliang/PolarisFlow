@@ -96,11 +96,279 @@ int selftest() {
 }
 } // namespace
 
+namespace {
+struct PanelState {
+    HWND window = nullptr;
+    HWND list = nullptr;
+    HWND status = nullptr;
+    HWND radius = nullptr;
+    std::vector<pfvr::InstanceRecord> instances;
+    std::uint32_t pid = 0;
+    std::uint64_t instanceId = 0;
+    bool selected = false;
+};
+PanelState *panel = nullptr;
+
+std::wstring panelPresetPath() {
+    wchar_t base[MAX_PATH]{};
+    GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    return std::wstring(base) + L"\\PolarisFlow\\panel-preset.bin";
+}
+
+void setStatus(const wchar_t *text) {
+    if (panel && panel->status)
+        SetWindowTextW(panel->status, text);
+}
+
+void refreshInstances() {
+    if (!panel)
+        return;
+    SendMessageW(panel->list, LB_RESETCONTENT, 0, 0);
+    panel->instances = pfvr::listInstances();
+    int select = -1;
+    for (std::size_t i = 0; i < panel->instances.size(); ++i) {
+        const auto &record = panel->instances[i];
+        wchar_t line[160]{};
+        swprintf_s(line, L"pid %lu   id %llx   rev %u   %ls", record.pid,
+                   static_cast<unsigned long long>(record.instanceId), record.revision,
+                   pfvr::processAlive(record.pid) ? L"alive" : L"dead");
+        SendMessageW(panel->list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line));
+        if (panel->selected && record.pid == panel->pid &&
+            record.instanceId == panel->instanceId)
+            select = static_cast<int>(i);
+    }
+    if (select >= 0)
+        SendMessageW(panel->list, LB_SETCURSEL, select, 0);
+}
+
+void refreshStatus() {
+    if (!panel)
+        return;
+    if (!panel->selected) {
+        setStatus(L"Select a running instance.");
+        return;
+    }
+    pfvr::ChannelSession session;
+    if (!session.open(panel->pid, panel->instanceId)) {
+        setStatus(L"Channel unavailable (instance stopped).");
+        return;
+    }
+    pfvr::ChannelResponse active{};
+    pfvr::ChannelResponse health{};
+    pfvr::ChannelResponse osd{};
+    if (!session.query(pfvr::channelGetActive, active) ||
+        !session.query(pfvr::channelGetHealth, health) ||
+        !session.query(pfvr::channelGetOsd, osd)) {
+        setStatus(L"Channel query failed.");
+        return;
+    }
+    SendMessageW(panel->radius, CB_SETCURSEL, active.active.config.radius - 1, 0);
+    wchar_t text[640]{};
+    swprintf_s(text,
+               L"revision %u   source %u\r\n"
+               L"enabled %u   radius %u   gpu %u\r\n"
+               L"health: fallback=%u failures=%u\r\n"
+               L"osd: enabled=%u visible=%u hotkey=%ls",
+               active.active.revision, active.active.source, active.active.config.enabled,
+               active.active.config.radius, active.active.config.gpu, health.health.fallbackActive,
+               health.health.synthesisFailures, osd.osd.enabled, osd.osd.visible, osd.osd.hotkey);
+    setStatus(text);
+}
+
+void selectInstance() {
+    if (!panel)
+        return;
+    const int index = static_cast<int>(SendMessageW(panel->list, LB_GETCURSEL, 0, 0));
+    if (index < 0 || index >= static_cast<int>(panel->instances.size())) {
+        panel->selected = false;
+        return;
+    }
+    panel->pid = panel->instances[index].pid;
+    panel->instanceId = panel->instances[index].instanceId;
+    panel->selected = true;
+    refreshStatus();
+}
+
+void applyRadius() {
+    if (!panel || !panel->selected) {
+        setStatus(L"Select a running instance first.");
+        return;
+    }
+    pfvr::ChannelSession session;
+    if (!session.open(panel->pid, panel->instanceId)) {
+        setStatus(L"Channel unavailable.");
+        return;
+    }
+    pfvr::ChannelResponse active{};
+    if (!session.query(pfvr::channelGetActive, active)) {
+        setStatus(L"Cannot read the active config.");
+        return;
+    }
+    pfvr::FrcConfigV1 config = active.active.config;
+    config.size = sizeof(config);
+    config.expectedRevision = active.active.revision;
+    const int index = static_cast<int>(SendMessageW(panel->radius, CB_GETCURSEL, 0, 0));
+    if (index >= 0)
+        config.radius = static_cast<std::uint32_t>(index + 1);
+    pfvr::FrcValidationV1 validation{};
+    std::uint32_t preview = 0;
+    if (!session.beginPreview(config, validation, preview)) {
+        wchar_t text[300]{};
+        swprintf_s(text, L"Rejected: %ls", validation.reason);
+        setStatus(text);
+        return;
+    }
+    pfvr::FrcApplyV1 applied{};
+    if (!session.apply(preview, applied)) {
+        wchar_t text[300]{};
+        swprintf_s(text, L"Apply failed: %ls", applied.reason);
+        setStatus(text);
+        return;
+    }
+    wchar_t text[160]{};
+    swprintf_s(text, L"Applied revision %u", applied.revision);
+    setStatus(text);
+    refreshStatus();
+}
+
+LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+    case WM_CREATE: {
+        const HINSTANCE instance = GetModuleHandleW(nullptr);
+        const DWORD base = WS_CHILD | WS_VISIBLE;
+        panel->window = hwnd;
+        panel->list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                      base | WS_VSCROLL | LBS_NOTIFY, 12, 12, 300, 330, hwnd,
+                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(100)), instance,
+                                      nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Refresh", base | BS_PUSHBUTTON, 12, 352, 100, 26, hwnd,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(101)), instance, nullptr);
+        panel->status = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 324, 12,
+                                        400, 250, hwnd,
+                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(102)),
+                                        instance, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Radius:", base, 324, 272, 60, 20, hwnd, nullptr, instance,
+                        nullptr);
+        panel->radius = CreateWindowExW(0, L"COMBOBOX", L"", base | CBS_DROPDOWNLIST, 384, 268, 70,
+                                        120, hwnd,
+                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(103)),
+                                        instance, nullptr);
+        for (int value = 1; value <= 8; ++value) {
+            wchar_t item[8]{};
+            swprintf_s(item, L"%d", value);
+            SendMessageW(panel->radius, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        }
+        CreateWindowExW(0, L"BUTTON", L"Apply radius", base | BS_PUSHBUTTON, 464, 268, 110, 26,
+                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(104)), instance,
+                        nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Export preset", base | BS_PUSHBUTTON, 324, 304, 120, 26,
+                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(105)), instance,
+                        nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Import preset", base | BS_PUSHBUTTON, 454, 304, 120, 26,
+                        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(106)), instance,
+                        nullptr);
+        SetTimer(hwnd, 1, 1000, nullptr);
+        refreshInstances();
+        refreshStatus();
+        return 0;
+    }
+    case WM_TIMER:
+        refreshInstances();
+        refreshStatus();
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wparam)) {
+        case 100:
+            if (HIWORD(wparam) == LBN_SELCHANGE)
+                selectInstance();
+            return 0;
+        case 101:
+            refreshInstances();
+            return 0;
+        case 104:
+            applyRadius();
+            return 0;
+        case 105: {
+            pfvr::SavedConfig config{};
+            if (pfvr::loadSavedConfig(config) &&
+                pfvr::writePreset(panelPresetPath(), config)) {
+                setStatus(L"Preset exported to %LOCALAPPDATA%\\PolarisFlow\\panel-preset.bin");
+            } else {
+                setStatus(L"Preset export failed.");
+            }
+            return 0;
+        }
+        case 106:
+            setStatus(pfvr::importPreset(panelPresetPath())
+                          ? L"Preset imported. It applies to the next launch."
+                          : L"Invalid preset; the saved config was not changed.");
+            return 0;
+        default:
+            return 0;
+        }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+}
+
+int runPanel(bool selftest) {
+    constexpr wchar_t className[] = L"PolarisFlowPanel";
+    WNDCLASSEXW cls{};
+    cls.cbSize = sizeof(cls);
+    cls.lpfnWndProc = panelProc;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    cls.lpszClassName = className;
+    if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return 1;
+    panel = new PanelState;
+    HWND window = CreateWindowExW(0, className, L"PolarisFlow panel", WS_OVERLAPPEDWINDOW, 80, 80,
+                                  760, 430, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) {
+        delete panel;
+        panel = nullptr;
+        return 1;
+    }
+    if (selftest) {
+        bool ok = true;
+        for (int id : {100, 101, 102, 103, 104, 105, 106})
+            ok = ok && GetDlgItem(window, id) != nullptr;
+        SendMessageW(window, WM_COMMAND, 101, 0);
+        DestroyWindow(window);
+        delete panel;
+        panel = nullptr;
+        std::puts(ok ? "panel window selftest PASS" : "panel window selftest FAIL");
+        return ok ? 0 : 1;
+    }
+    ShowWindow(window, SW_SHOW);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    delete panel;
+    panel = nullptr;
+    return 0;
+}
+} // namespace
+
 int wmain(int argc, wchar_t **argv) {
     const std::wstring command = argc > 1 ? argv[1] : L"--list";
     const std::wstring argument = argc > 2 ? argv[2] : L"";
     if (command == L"--selftest")
         return selftest();
+    if (command == L"--window")
+        return runPanel(false);
+    if (command == L"--window-selftest")
+        return runPanel(true);
     if (command == L"--list") {
         const auto records = pfvr::listInstances();
         if (records.empty()) {
@@ -227,7 +495,8 @@ int wmain(int argc, wchar_t **argv) {
         std::wprintf(L"imported preset from %ls\n", argument.c_str());
         return 0;
     }
-    std::puts("usage: pf-panel [--list|--prune|--selftest|--query <pid> <id>|"
+    std::puts("usage: pf-panel [--window|--list|--prune|--selftest|"
+              "--query <pid> <id>|"
               "--set <pid> <id> radius=7|"
               "--export <path>|--import <path>]");
     return 2;

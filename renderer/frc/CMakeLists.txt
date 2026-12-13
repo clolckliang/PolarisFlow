@@ -46,8 +46,10 @@ target_include_directories(pf-panel PRIVATE
   ${CMAKE_SOURCE_DIR}/renderer)
 target_compile_definitions(pf-panel PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_features(pf-panel PRIVATE cxx_std_20)
+target_link_libraries(pf-panel PRIVATE user32 gdi32)
 if(BUILD_TESTING)
   add_test(NAME panel-selftest COMMAND pf-panel --selftest)
+  add_test(NAME panel-window-selftest COMMAND pf-panel --window-selftest)
 endif()
 
 if(BUILD_TESTING)

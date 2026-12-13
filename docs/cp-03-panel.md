@@ -39,6 +39,7 @@ pf-panel --list                 # PID / instanceId / revision / 存活
 pf-panel --prune                # 清理已退出实例的握手文件
 pf-panel --query <pid> <id>     # 通过命名管道读取 active/health/osd
 pf-panel --set <pid> <id> radius=7[,enabled=1]   # 预览并热应用
+pf-panel --window               # 交互式面板（实例列表 + 状态 + radius + 预设）
 pf-panel --export <preset>      # 把当前保存配置导出为预设
 pf-panel --import <preset>      # 校验并原子写入保存配置
 pf-panel --selftest             # 自检（CTest: panel-selftest）
@@ -73,3 +74,11 @@ CTest 现有 10 项（新增 `panel-selftest`）。
   - 连接断开时服务端自动 `Cancel` 该连接所有未提交 preview；
   - `--set` 打开会话 → 读 active → 构造草稿 → BeginPreview → Apply，打印新 revision；
 - `controlChannelWrites`：打开预览后直接断开 → 旧 preview Apply 失败（已撤销）；重新预览并 Apply 成功、active revision/radius 更新；非法 radius 在通道侧被拒。
+
+## 交互式面板窗口
+
+- `pf-panel --window`：左侧实例列表（PID/ID/revision/存活，1 s 刷新），右侧显示 active/health/OSD；
+- radius 下拉 + Apply radius：走 v2 通道 BeginPreview/Apply，失败显示 validation/apply 原因；
+- Export preset / Import preset：固定路径 `%LOCALAPPDATA%\PolarisFlow\panel-preset.bin`，导入失败不改变现有保存配置；
+- 选中实例后若通道不可用会显示提示；断开时服务端自动撤销未提交预览；
+- `pf-panel --window-selftest` 验证窗口与 7 个控件创建、Refresh 不崩溃；CTest 现为 11 项。
