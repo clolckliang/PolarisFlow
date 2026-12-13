@@ -1,9 +1,38 @@
 #include "polaris/flow.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace polaris {
 namespace {
+int hierarchicalScales() {
+    int value = 4;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_HIER_SCALES") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_HIER_SCALES"))
+        value = std::atoi(env);
+#endif
+    return value >= 4 ? 4 : 2;
+}
+
+int mergeMinAverage() {
+    int value = 0;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_MERGE_MIN") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_MERGE_MIN"))
+        value = std::atoi(env);
+#endif
+    return std::max(0, value);
+}
+
 // Each level is legal NV12. Only luma participates in the search.
 Frame reduce(Size s, View input, Size half) {
     Frame output(half.bytes(), 128);
@@ -28,6 +57,10 @@ void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coars
             if (!best.sad)
                 continue;
             int w = std::min(block, s.width - x), h = std::min(block, s.height - y);
+            // MVU's badsad idea: only retry blocks whose fine match is poor.
+            static const int minAverage = mergeMinAverage();
+            if (best.sad <= minAverage * w * h)
+                continue;
             int gx = (x + block / 2) / (4 * scale) - 1, gy = (y + block / 2) / (4 * scale) - 1;
             for (int j = std::max(0, gy); j <= std::min(gy + 1, rows - 1); ++j)
                 for (int i = std::max(0, gx); i <= std::min(gx + 1, cols - 1); ++i) {
@@ -52,9 +85,12 @@ void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coars
 
 void Pair::extendSearch(int limitOverride) {
     const int limit = limitOverride > 0 ? limitOverride : grid_.radius;
+    const int maxScale = hierarchicalScales();
     Size from = size_;
     Frame a, b;
     for (int scale : {2, 4}) {
+        if (scale > maxScale)
+            break;
         if (limit <= 2 * scale || from.width < 16 || from.height < 16)
             break;
         Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
