@@ -87,6 +87,8 @@ void noteStart(bool interpolation, const std::wstring &backend, Rate source, Rat
 }
 
 void noteEvent(const wchar_t *text) {
+    std::fwprintf(stderr, L"frc: %ls\n", text);
+    std::fflush(stderr);
     wchar_t path[MAX_PATH]{};
     if (!GetTempPathW(MAX_PATH, path))
         return;
@@ -274,19 +276,27 @@ class OneType final : public IEnumMediaTypes {
         return left;
     }
     HRESULT STDMETHODCALLTYPE Next(ULONG count, AM_MEDIA_TYPE **types, ULONG *fetched) override {
+        std::fprintf(stderr, "trace: OneType::Next count=%lu\n", static_cast<unsigned long>(count));
+        std::fflush(stderr);
         if (!types)
             return E_POINTER;
         if (fetched)
             *fetched = 0;
         if (next_ || count == 0)
             return S_FALSE;
+        // Some callers walk the whole requested array instead of `fetched`.
+        for (ULONG i = 1; i < count; ++i)
+            types[i] = nullptr;
         types[0] = cloneType(type_);
+        std::fprintf(stderr, "trace: Next cloned=%p\n", static_cast<void *>(types[0]));
+        std::fflush(stderr);
         if (!types[0])
             return E_OUTOFMEMORY;
         if (fetched)
             *fetched = 1;
         next_ = 1;
-        return S_OK;
+        // S_OK only when the caller's request was fully satisfied.
+        return count == 1 ? S_OK : S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
         next_ = count ? 1 : next_;
@@ -339,9 +349,12 @@ class PinBase : public IPin {
     HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE *type) override {
         Format format;
         Rate source;
-        if (parseFormat(type, format, source))
+        if (parseFormat(type, format, source)) {
+            noteEvent(L"query: QueryAccept ok");
             return S_OK;
+        }
         noteRejectedType(type);
+        noteEvent(L"query: QueryAccept rejected");
         return S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes **out) override;
@@ -423,6 +436,9 @@ class OutputPin final : public PinBase {
     HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin *, const AM_MEDIA_TYPE *) override {
         return E_UNEXPECTED;
     }
+    // Before the pin is connected some renderers ask the sender what format it
+    // will produce; the definition reports the type negotiated upstream.
+    HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE *type) override;
     HRESULT STDMETHODCALLTYPE connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) override;
     HRESULT STDMETHODCALLTYPE Disconnect() override;
     HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE *type) override {
@@ -657,6 +673,8 @@ HRESULT PinBase::QueryId(LPWSTR *id) {
 }
 
 HRESULT PinBase::EnumMediaTypes(IEnumMediaTypes **out) {
+    std::fprintf(stderr, "trace: EnumMediaTypes\n");
+    std::fflush(stderr);
     if (!out)
         return E_POINTER;
     *out = nullptr;
@@ -726,7 +744,30 @@ HRESULT InputPin::EndOfStream() {
     return owner_->onEndOfStream();
 }
 
+HRESULT OutputPin::ConnectionMediaType(AM_MEDIA_TYPE *type) {
+    const HRESULT connected = PinBase::ConnectionMediaType(type);
+    if (SUCCEEDED(connected))
+        return connected;
+    const AM_MEDIA_TYPE *advertised = owner()->advertised();
+    if (!advertised || !type)
+        return connected;
+    *type = *advertised;
+    type->pbFormat = nullptr;
+    type->cbFormat = 0;
+    if (advertised->pbFormat && advertised->cbFormat) {
+        type->pbFormat = static_cast<BYTE *>(CoTaskMemAlloc(advertised->cbFormat));
+        if (!type->pbFormat)
+            return E_OUTOFMEMORY;
+        std::memcpy(type->pbFormat, advertised->pbFormat, advertised->cbFormat);
+        type->cbFormat = advertised->cbFormat;
+    }
+    noteEvent(L"query: ConnectionMediaType served the negotiated type");
+    return S_OK;
+}
+
 HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
+    std::fprintf(stderr, "trace: connectDownstream\n");
+    std::fflush(stderr);
     if (!other || !type)
         return E_POINTER;
     if (peer())

@@ -559,8 +559,11 @@ std::vector<Byte> frame(int seed) {
 AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667,
                         int stride = 0) {
     std::memset(&header, 0, sizeof(header));
+    header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     header.bmiHeader.biWidth = 320;
     header.bmiHeader.biHeight = 180;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 12;
     header.bmiHeader.biSizeImage = stride ? stride * 180 * 3 / 2 : 320 * 180 * 3 / 2;
     header.AvgTimePerFrame = average;
     AM_MEDIA_TYPE type{};
