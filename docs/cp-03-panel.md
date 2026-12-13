@@ -82,8 +82,8 @@ CTest 现有 10 项（新增 `panel-selftest`）。
 
 - `pf-panel --window`：左侧实例列表（PID/ID/revision/存活，1 s 刷新），右侧显示 active/health/OSD；
 - radius 下拉 + Apply radius：走 v2 通道 BeginPreview/Apply，失败显示 validation/apply 原因；
-- Export preset / Import preset：固定路径 `%LOCALAPPDATA%\PolarisFlow\panel-preset.bin`，导入失败不改变现有保存配置；
+- Export preset / Import preset：路径来自可编辑文本框（默认 `%LOCALAPPDATA%\PolarisFlow\panel-preset.bin`），Browse 使用 `GetOpenFileNameW`；导入失败不改变现有保存配置；
 - Export diag JSON / Export diag CSV：通过通道生成诊断文件；状态区显示分段/记录数与导出路径；
 - `algo:` 行显示 phase、平均矢量、残差、置信度、cut；ROI 冻结固定显示 `roi=-`（算法未实现）。
 - 选中实例后若通道不可用会显示提示；断开时服务端自动撤销未提交预览；
-- `pf-panel --window-selftest` 验证窗口与 7 个控件创建、Refresh 不崩溃；CTest 现为 11 项。
+- `pf-panel --window-selftest` 验证窗口与 11 个控件（含路径编辑框、Browse）创建、Refresh 不崩溃；CTest 现为 11 项。

@@ -5,6 +5,7 @@
 #include "frc/control_channel.hpp"
 
 #include <cstdio>
+#include <commdlg.h>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,7 @@ struct PanelState {
     HWND list = nullptr;
     HWND status = nullptr;
     HWND radius = nullptr;
+    HWND presetPath = nullptr;
     std::vector<pfvr::InstanceRecord> instances;
     std::uint32_t pid = 0;
     std::uint64_t instanceId = 0;
@@ -118,6 +120,13 @@ std::wstring panelPresetPath() {
 void setStatus(const wchar_t *text) {
     if (panel && panel->status)
         SetWindowTextW(panel->status, text);
+}
+
+std::wstring presetPathText() {
+    wchar_t path[MAX_PATH]{};
+    if (panel && panel->presetPath)
+        GetWindowTextW(panel->presetPath, path, MAX_PATH);
+    return path[0] ? std::wstring(path) : panelPresetPath();
 }
 
 void refreshInstances() {
@@ -310,6 +319,11 @@ LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
         CreateWindowExW(0, L"BUTTON", L"Export diag CSV", base | BS_PUSHBUTTON, 464, 340, 130, 26,
                         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(108)), instance,
                         nullptr);
+        panel->presetPath = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", panelPresetPath().c_str(), base | ES_AUTOHSCROLL, 324, 372,
+            280, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(109)), instance, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Browse...", base | BS_PUSHBUTTON, 612, 370, 90, 26, hwnd,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(110)), instance, nullptr);
         SetTimer(hwnd, 1, 1000, nullptr);
         refreshInstances();
         refreshStatus();
@@ -333,19 +347,37 @@ LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
             return 0;
         case 105: {
             pfvr::SavedConfig config{};
-            if (pfvr::loadSavedConfig(config) &&
-                pfvr::writePreset(panelPresetPath(), config)) {
-                setStatus(L"Preset exported to %LOCALAPPDATA%\\PolarisFlow\\panel-preset.bin");
+            const std::wstring path = presetPathText();
+            if (pfvr::loadSavedConfig(config) && pfvr::writePreset(path, config)) {
+                wchar_t text[420]{};
+                swprintf_s(text, L"Preset exported to %ls", path.c_str());
+                setStatus(text);
             } else {
                 setStatus(L"Preset export failed.");
             }
             return 0;
         }
-        case 106:
-            setStatus(pfvr::importPreset(panelPresetPath())
+        case 106: {
+            const std::wstring path = presetPathText();
+            setStatus(pfvr::importPreset(path)
                           ? L"Preset imported. It applies to the next launch."
                           : L"Invalid preset; the saved config was not changed.");
             return 0;
+        }
+        case 110: {
+            wchar_t file[MAX_PATH]{};
+            GetWindowTextW(panel->presetPath, file, MAX_PATH);
+            OPENFILENAMEW dialog{};
+            dialog.lStructSize = sizeof(dialog);
+            dialog.hwndOwner = hwnd;
+            dialog.lpstrFile = file;
+            dialog.nMaxFile = MAX_PATH;
+            dialog.lpstrFilter = L"Preset (*.bin)\0*.bin\0All files\0*.*\0";
+            dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&dialog))
+                SetWindowTextW(panel->presetPath, file);
+            return 0;
+        }
         case 107:
             exportDiagnostics(0);
             return 0;
@@ -380,7 +412,7 @@ int runPanel(bool selftest) {
         return 1;
     panel = new PanelState;
     HWND window = CreateWindowExW(0, className, L"PolarisFlow panel", WS_OVERLAPPEDWINDOW, 80, 80,
-                                  760, 430, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                                  760, 470, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!window) {
         delete panel;
         panel = nullptr;
@@ -388,7 +420,7 @@ int runPanel(bool selftest) {
     }
     if (selftest) {
         bool ok = true;
-        for (int id : {100, 101, 102, 103, 104, 105, 106, 107, 108})
+        for (int id : {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110})
             ok = ok && GetDlgItem(window, id) != nullptr;
         SendMessageW(window, WM_COMMAND, 101, 0);
         DestroyWindow(window);
