@@ -59,7 +59,8 @@ git diff --check
 
 ## 6. 依赖与许可
 
-- Vulkan SDK 仅构建期需要，运行时不随包分发；
-- FFmpeg/Python 只用于测试与生成样片，样片与电影片段不入库；
-- 若引入神经网络权重或第三方库，记录来源、版本、许可、硬件要求和无该依赖时的行为；
-- 核对仓库 LICENSE 与二进制内嵌的第三方许可声明。
+- 按 [third-party.md](third-party.md) 核对依赖矩阵：Vulkan-Headers 仅构建期，FFmpeg/Python 只用于测试与样片；
+- **仓库目前没有 `LICENSE`**：公开或分发前先由所有者决定许可证并添加；
+- **GPL 边界**：`PolarisFlowRenderer.ax` 引用 MPC-VR-Edition 的 `AutoCadence.h`（GPL-3.0-or-later），分发时需附许可证文本与源码获取方式；`PolarisFlowFRC.ax` 不含该头文件；
+- 样片、电影片段、`.ax`/`.exe`/`.spv` 与探针日志不入库；
+- 若引入神经网络权重或第三方库，记录来源、版本、许可、硬件要求和无该依赖时的行为。

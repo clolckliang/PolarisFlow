@@ -6,7 +6,7 @@
 
 **播放器状态** 保留 [v0.2 MPC-VR 接入预览](docs/mpcvr.md) 的只读属性页和可选 PTS 观察器。当前适配器不向播放器插帧。需要旧接口时切换到 [archive/v0.2-preview](https://github.com/clolckliang/PolarisFlow/tree/archive/v0.2-preview)。新 CLI 以 `--vulkan` 取代旧的着色器路径，旧画质对照使用 `--mode=reference`。
 
-[算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md) · [发布检查清单](docs/release-checklist.md)
+[算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md) · [发布检查清单](docs/release-checklist.md) · [第三方依赖与许可](docs/third-party.md)
 
 ## 一帧是怎样生成的
 
