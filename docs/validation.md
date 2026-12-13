@@ -150,6 +150,37 @@ python tools/compare_mvu.py build-vk/Release/pf-convert.exe --no-mvu --samples b
 
 读法：遮挡软权重、运动场后处理、额外细化与邻块传播都没有带来收益，说明当前 SAD 块匹配 + 双向投影已经接近这套架构的上限；真正的差距在**搜索架构本身**（半径 4→16 可拿回约 0.7 dB 中的大部分，但半径 12 起超预算）。要再往上走需要更强的匹配（层级/金字塔细化、多假设或稠密光流），而不是后处理或候选补丁。后续若在 RX 590 上有预算余量，可把半径提高到 8（1080p p95 36.5 ms，余量约 12%）。
 
+### 5.5 层级扩展：用 balanced 的代价拿到 pyramid 质量
+
+`pyramid` 模式先用 radius 16 做全分辨率搜索、再叠加 1/2 与 1/4 粗层假设，质量最好但远超预算。反过来只保留**粗层假设**：`balanced` 按常规半径（4/6）估计全分辨率场，然后复用 `extendSearch` 的 1/2、1/4 层级与 merge（接受位移上限 16），用环境变量 `POLARISFLOW_EXP_HIER=1` 门控（默认关闭，基线不变）。
+
+四组样片（`balanced`，radius 4 + 层级）与 `pyramid` 逐项一致：
+
+| 样片 | 层级 r4 Y / occ | pyramid Y / occ |
+| --- | ---: | ---: |
+| testsrc2 30→60 | 30.906 / 17.778 | 30.906 / 17.778 |
+| testsrc2 24→60 | 31.661 / 19.523 | 31.661 / 19.523 |
+| Big Buck Bunny | 35.346 / 25.568 | 35.346 / 25.568 |
+| bikes | 27.615 / 18.416 | 27.615 / 18.416 |
+
+1080p Vulkan 合成平移的代价：
+
+| 配置 | interval p50 / p95 | above 41.67 ms |
+| --- | ---: | ---: |
+| balanced r4（基线） | 24.2 / 28.3 ms | 0/48 |
+| balanced r4 + 层级 | 32.9 / 38.5 ms | 0/48 |
+| pyramid r16 | 64.0 / 98.3 ms | 48/48 |
+
+读法：层级扩展把 pyramid 的质量压到约一半的代价，p95 仍在 41.67 ms 内（余量约 7.6%，但低于 20% 的目标）。下一步应优化 merge（低 SAD 时跳过粗层候选、限制候选数）把 p95 压到 33 ms 以内，再决定是否把它设为默认或独立 mode。
+
+复现：
+
+```powershell
+$env:POLARISFLOW_EXP_HIER = '1'
+python tools/compare_mvu.py build-vk/Release/pf-convert.exe --no-mvu --samples build-samples/skvideo/datasets/data
+.\build-frc\Release\pf-bench.exe --vulkan --radius 4
+```
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。

@@ -2,9 +2,23 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 namespace polaris {
+namespace {
+bool hierarchicalProbe() {
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    return getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_HIER") == 0 && required &&
+           std::atoi(buffer) != 0;
+#else
+    const char *env = std::getenv("POLARISFLOW_EXP_HIER");
+    return env && std::atoi(env) != 0;
+#endif
+}
+} // namespace
 int Size::pixels() const {
     if (width < 2 || height < 2 || width > 8192 || height > 8192 || width % 2 || height % 2)
         throw std::invalid_argument("NV12 needs even dimensions in [2,8192]");
@@ -67,6 +81,8 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     verify(s, fields_, fine);
     if (mode == Mode::Pyramid)
         extendSearch();
+    if (mode == Mode::Balanced && hierarchicalProbe())
+        extendSearch(16);
 }
 void Pair::verify(Size s, const Fields &fields, Search grid) {
     const int limit = grid.radius * grid.pel;

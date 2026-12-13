@@ -84,7 +84,7 @@ class Pair {
     Mode mode_;
     Search grid_;
     Fields fields_;
-    void extendSearch();
+    void extendSearch(int limit = 0);
     static void verify(Size, const Fields &, Search);
     Frame synthesize(double phase) const;
 };

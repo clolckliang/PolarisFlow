@@ -50,20 +50,21 @@ void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coars
 }
 } // namespace
 
-void Pair::extendSearch() {
+void Pair::extendSearch(int limitOverride) {
+    const int limit = limitOverride > 0 ? limitOverride : grid_.radius;
     Size from = size_;
     Frame a, b;
     for (int scale : {2, 4}) {
-        if (grid_.radius <= 2 * scale || from.width < 16 || from.height < 16)
+        if (limit <= 2 * scale || from.width < 16 || from.height < 16)
             break;
         Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
         a = reduce(from, scale == 2 ? a_ : View(a), low);
         b = reduce(from, scale == 2 ? b_ : View(b), low);
-        Search grid{std::min(4, (grid_.radius + scale - 1) / scale), 4, 2};
+        Search grid{std::min(4, (limit + scale - 1) / scale), 4, 2};
         auto coarse = matcher_.estimate(low, a, b, grid);
         verify(low, coarse, grid);
-        merge(size_, a_, b_, fields_.forward, low, coarse.forward, scale, grid_.radius);
-        merge(size_, b_, a_, fields_.reverse, low, coarse.reverse, scale, grid_.radius);
+        merge(size_, a_, b_, fields_.forward, low, coarse.forward, scale, limit);
+        merge(size_, b_, a_, fields_.reverse, low, coarse.reverse, scale, limit);
         from = low;
     }
 }
