@@ -108,4 +108,5 @@
 - 快照升级 v2：分辨率/步长/半径/后端；`renderer/frc/osd.hpp` 统一格式化“路径、格式、帧率、in/out/rejected、绘制、刷新率、late、A/V、半径”；未知值显示“—”。
 - 属性页读取 `IFrcSnapshot` 并追加四行摘要；`pf-preview` 在窗口底部保留 56 px 状态条，用 GDI 绘制同样四行。
 - 测试：`snapshotApi` 与 `filter_renderer` 覆盖 v2 字段；全套 9/9。
-- **未完成**：PotPlayer 浮层、字幕共存、跨屏 DPI、全屏/不可用回退；当前桌面会话下屏幕抓取挂起，状态条截图验收待可交互桌面。
+- **分层浮层**：`renderer/frc/overlay.hpp` 的 `OsdOverlay`（分层、点击穿透、不抢焦点、跟随 owner），预览 `--overlay` 播放正常；`--overlay-selftest` 全部检查 PASS。
+- **未完成**：挂到 PotPlayer 视频窗口（owner 生命周期/全屏/DPI）、字幕避让、跨屏与不可用回退；当前桌面会话下屏幕抓取挂起，截图验收待可交互桌面。

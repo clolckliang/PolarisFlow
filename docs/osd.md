@@ -54,4 +54,6 @@ OSD-01 只提供数据；不改变渲染、不引入图形依赖。
 - 属性页 `Page::Activate` 现在同时读取 `IFrcStatus` 与 `IFrcSnapshot`，在计数信息后追加四行 OSD 摘要。
 - 预览工具 `pf-preview` 在窗口底部保留 56 px 状态条，每秒把同一四行文本用 GDI 绘制；视频子窗口只占上方区域。
 - 自动测试：`snapshotApi`（v2 字段、路径、后端、半径、过小 buffer）与 `filter_renderer`（渲染器路径/分辨率/后端）通过，全套 9/9。
-- **未完成**：PotPlayer 浮层（置顶/鼠标穿透/不抢焦点）、字幕共存、跨屏 DPI、全屏与不可用回退；本次环境里屏幕抓取（gdigrab/CopyFromScreen）挂起，预览状态条的截图验收留待可交互桌面。
+- **分层浮层（已实现并自检）**：`renderer/frc/overlay.hpp` 提供 `OsdOverlay`：`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，`WM_NCHITTEST` 返回 `HTTRANSPARENT`，`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，跟随 owner 客户端左上角。
+- 预览工具新增 `--overlay`（播放时在视频窗口上显示同一四行）与 `--overlay-selftest`。自检输出：`layered=1 transparent=1 noactivate=1 stoleFocus=0 clickThrough=1`，判定 PASS；`--overlay` 播放 6 s 正常结束。
+- **未完成**：把 `OsdOverlay` 挂到 PotPlayer 的视频窗口（需要处理 owner 生命周期、全屏模式与 DPI）、字幕避让、跨屏与不可用回退；当前环境屏幕抓取仍挂起，截图验收留待可交互桌面。

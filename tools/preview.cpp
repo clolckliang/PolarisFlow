@@ -5,6 +5,7 @@
 //   pf-preview.exe [file] [--seconds N] [--width W] [--height H]
 #include "frc/filter.hpp"
 #include "frc/osd.hpp"
+#include "frc/overlay.hpp"
 #include "ids.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -206,6 +207,37 @@ bool snapshot(HWND window, const wchar_t *path) {
     ReleaseDC(target, windowDc);
     return ok;
 }
+bool runOverlaySelftest(HWND owner) {
+    pfvr::OsdOverlay overlay;
+    if (!overlay.create(GetModuleHandleW(nullptr))) {
+        std::puts("overlay create failed");
+        return false;
+    }
+    wchar_t lines[4][176]{};
+    for (int i = 0; i < 4; ++i)
+        swprintf_s(lines[i], L"OSD selftest line %d", i + 1);
+    overlay.setLines(lines);
+    overlay.follow(owner);
+    overlay.show();
+    Sleep(250);
+    const LONG_PTR style = GetWindowLongPtrW(overlay.hwnd(), GWL_EXSTYLE);
+    const bool layered = (style & WS_EX_LAYERED) != 0;
+    const bool transparent = (style & WS_EX_TRANSPARENT) != 0;
+    const bool noactivate = (style & WS_EX_NOACTIVATE) != 0;
+    const bool stoleFocus = GetForegroundWindow() == overlay.hwnd();
+    RECT rect{};
+    GetWindowRect(overlay.hwnd(), &rect);
+    const POINT center{(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+    const HWND hit = WindowFromPoint(center);
+    const bool clickThrough = hit != overlay.hwnd();
+    std::wprintf(L"overlay: layered=%d transparent=%d noactivate=%d stoleFocus=%d "
+                 L"clickThrough=%d hit=%p\n",
+                 layered, transparent, noactivate, stoleFocus, clickThrough, hit);
+    const bool ok = layered && transparent && noactivate && !stoleFocus && clickThrough;
+    std::puts(ok ? "overlay selftest PASS" : "overlay selftest FAIL");
+    overlay.destroy();
+    return ok;
+}
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
@@ -214,6 +246,8 @@ int wmain(int argc, wchar_t **argv) {
     int width = 1280, height = 720;
     bool stockRenderer = false;
     bool resizeTest = false;
+    bool overlayEnabled = false;
+    bool overlaySelftest = false;
     double seekTo = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -227,6 +261,10 @@ int wmain(int argc, wchar_t **argv) {
             stockRenderer = true;
         else if (arg == L"--resize")
             resizeTest = true;
+        else if (arg == L"--overlay")
+            overlayEnabled = true;
+        else if (arg == L"--overlay-selftest")
+            overlaySelftest = true;
         else if (arg == L"--seek" && i + 1 < argc)
             seekTo = _wtof(argv[++i]);
         else if (arg.rfind(L"--", 0) != 0)
@@ -260,10 +298,18 @@ int wmain(int argc, wchar_t **argv) {
     UpdateWindow(window);
     SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetForegroundWindow(window);
+    if (overlaySelftest) {
+        const bool ok = runOverlaySelftest(window);
+        DestroyWindow(window);
+        return ok ? 0 : 1;
+    }
     // Players hand the renderer a child window of their UI; mimic that.
     HWND videoWindow = CreateWindowExW(
         0, cls.lpszClassName, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         0, 0, width, height - 56, window, nullptr, cls.hInstance, nullptr);
+    pfvr::OsdOverlay overlay;
+    if (overlayEnabled)
+        overlay.create(GetModuleHandleW(nullptr));
 
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     IGraphBuilder *graph = nullptr;
@@ -402,6 +448,11 @@ int wmain(int argc, wchar_t **argv) {
                 snapshotStatus->Read(&snap);
             pfvr::OsdText osd{};
             pfvr::formatOsd(snap, counters, pfvr::osdDisplayHz(), osd);
+            if (overlayEnabled) {
+                overlay.setLines(osd.lines);
+                overlay.follow(videoWindow);
+                overlay.show();
+            }
             if (HDC dc = GetDC(window)) {
                 RECT strip{0, height - 56, width, height};
                 FillRect(dc, &strip, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
@@ -454,10 +505,9 @@ int wmain(int argc, wchar_t **argv) {
     renderer->Release();
     decoder->Release();
     splitter->Release();
+    overlay.destroy();
     DestroyWindow(window);
     if (SUCCEEDED(com))
         CoUninitialize();
     return 0;
 }
-
-
