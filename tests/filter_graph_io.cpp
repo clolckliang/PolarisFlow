@@ -1,6 +1,7 @@
 // Drives the filter through a real DirectShow graph: fake upstream pin -> filter ->
 // recording sink. Covers connection, allocator negotiation, delivery, flush and EOS.
 #include "frc/filter.hpp"
+#include "frc/page_draft.hpp"
 #include "frc/timing.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
@@ -1808,6 +1809,98 @@ void persistence() {
     _putenv_s("POLARISFLOW_CONFIG_PATH", "");
     DeleteFileW(path);
 }
+
+// CP-02: page draft model, validation, apply/cancel, locks and defaults.
+void pageDraftController() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness harness;
+    pfvr::IFrcControl *control = nullptr;
+    check(harness.filter->QueryInterface(pfvr::frcControlId,
+                                         reinterpret_cast<void **>(&control)),
+          "page control interface");
+    pfvr::PageDraft draft;
+    require(draft.Load(control), "page draft loads the active config");
+    const std::uint32_t baseRadius = draft.active().config.radius;
+    const std::uint32_t nextRadius = baseRadius == 8 ? 7 : baseRadius + 1;
+    require(draft.setRadius(nextRadius), "radius draft is writable");
+    require(draft.dirty(), "radius draft marks the page dirty");
+    require(draft.Validate(), "radius draft validates");
+    require(draft.validation().requiresReconnect == 0, "radius draft is hot applicable");
+    require(draft.Apply(), "radius draft applies");
+    require(draft.active().config.radius == nextRadius && !draft.dirty(),
+            "applied draft matches the new active config");
+
+    const std::uint32_t activeGpu = draft.active().config.gpu;
+    require(draft.setGpu(activeGpu == 0), "gpu draft is writable");
+    require(draft.Validate(), "gpu draft validates");
+    require(draft.validation().requiresReconnect == 1, "gpu draft needs a reconnect");
+    require(!draft.Apply(), "gpu draft is refused");
+    require(draft.active().config.gpu == activeGpu, "refused apply keeps the active gpu");
+    draft.Cancel();
+    require(!draft.dirty(), "cancel restores the active config");
+
+    draft.setLock(pfvr::PageDraft::lockRadius, true);
+    const std::uint32_t lockedRadius = draft.draft().radius;
+    require(!draft.setRadius(lockedRadius == 8 ? 7 : lockedRadius + 1),
+            "locked radius rejects edits");
+    require(draft.draft().radius == lockedRadius, "locked radius keeps its value");
+    draft.setLock(pfvr::PageDraft::lockRadius, false);
+
+    draft.Defaults();
+    require(draft.draft().enabled == 0 && draft.draft().radius == 4,
+            "defaults are passthrough with radius 4");
+    control->Release();
+    check(harness.filter->Stop(), "stop page draft filter");
+}
+
+// CP-02: the page window wires the draft model to real controls.
+void pageWindow() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness harness;
+    pfvr::IFrcControl *control = nullptr;
+    check(harness.filter->QueryInterface(pfvr::frcControlId,
+                                         reinterpret_cast<void **>(&control)),
+          "page window control");
+    pfvr::FrcActiveV1 active{};
+    active.size = 0;
+    check(control->GetActive(&active), "page window active");
+    const std::uint32_t targetRadius = active.config.radius == 8 ? 7 : active.config.radius + 1;
+
+    IPropertyPage *page = nullptr;
+    check(pfvr::createPage(IID_IPropertyPage, reinterpret_cast<void **>(&page)),
+          "create property page");
+    IUnknown *target = nullptr;
+    check(harness.filter->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&target)),
+          "page target");
+    check(page->SetObjects(1, &target), "page set objects");
+    HWND host = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 600, 420, nullptr, nullptr,
+                                nullptr, nullptr);
+    require(host != nullptr, "page host window");
+    RECT rect{0, 0, 520, 340};
+    check(page->Activate(host, &rect, FALSE), "activate property page");
+    HWND panel = FindWindowExW(host, nullptr, L"PolarisFlowPage", nullptr);
+    require(panel != nullptr, "page panel exists");
+    HWND radius = GetDlgItem(panel, 1002);
+    HWND apply = GetDlgItem(panel, 2001);
+    require(radius != nullptr && apply != nullptr, "page controls exist");
+    SendMessageW(radius, CB_SETCURSEL, targetRadius - 1, 0);
+    SendMessageW(panel, WM_COMMAND, MAKEWPARAM(1002, CBN_SELCHANGE),
+                 reinterpret_cast<LPARAM>(radius));
+    SendMessageW(panel, WM_COMMAND, MAKEWPARAM(2001, BN_CLICKED),
+                 reinterpret_cast<LPARAM>(apply));
+    pfvr::FrcActiveV1 updated{};
+    updated.size = 0;
+    check(control->GetActive(&updated), "page window updated active");
+    require(updated.config.radius == targetRadius, "Apply commits the draft radius");
+    page->Deactivate();
+    DestroyWindow(host);
+    target->Release();
+    page->Release();
+    control->Release();
+    check(harness.filter->Stop(), "stop page window filter");
+}
 } // namespace
 
 int main() {
@@ -1838,6 +1931,8 @@ int main() {
     controlApi();
     controlHealth();
     persistence();
+    pageDraftController();
+    pageWindow();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

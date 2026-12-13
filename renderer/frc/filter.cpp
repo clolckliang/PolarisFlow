@@ -5,6 +5,7 @@
 #include "frc/timing.hpp"
 #include "frc/osd.hpp"
 #include "frc/osd_thread.hpp"
+#include "frc/page_draft.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -1691,6 +1692,17 @@ class Page final : public IPropertyPage {
     IUnknown *owner_ = nullptr;
     IPropertyPageSite *site_ = nullptr;
     HWND window_ = nullptr;
+    HWND overview_ = nullptr;
+    HWND enabledBox_ = nullptr;
+    HWND radiusBox_ = nullptr;
+    HWND lockEnabled_ = nullptr;
+    HWND lockRadius_ = nullptr;
+    HWND statusText_ = nullptr;
+    pfvr::PageDraft *draft_ = nullptr;
+    static LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
+    void syncControls();
+    void refreshPanel();
+    void applyDraft();
     ~Page() {
         Deactivate();
         SetObjects(0, nullptr);
@@ -1739,7 +1751,7 @@ class Page final : public IPropertyPage {
             return E_POINTER;
         *info = {};
         info->cb = sizeof(*info);
-        info->size = {480, 200};
+        info->size = {520, 340};
         const wchar_t title[] = L"PolarisFlow FRC";
         info->pszTitle = static_cast<wchar_t *>(CoTaskMemAlloc(sizeof(title)));
         if (!info->pszTitle)
@@ -1752,63 +1764,84 @@ class Page final : public IPropertyPage {
             return E_INVALIDARG;
         if (window_)
             return E_UNEXPECTED;
-        pfvr::FrcCounters counters{};
-        pfvr::IFrcStatus *status = nullptr;
-        if (owner_ &&
-            SUCCEEDED(owner_->QueryInterface(pfvr::frcStatusId,
-                                             reinterpret_cast<void **>(&status)))) {
-            status->Read(&counters);
-            status->Release();
+        static bool registered = false;
+        if (!registered) {
+            WNDCLASSEXW cls{};
+            cls.cbSize = sizeof(cls);
+            cls.lpfnWndProc = panelProc;
+            cls.hInstance = GetModuleHandleW(nullptr);
+            cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            cls.lpszClassName = L"PolarisFlowPage";
+            if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+                return E_FAIL;
+            registered = true;
         }
-        pfvr::FrcSnapshotV1 snapshot{};
-        snapshot.size = 0;
-        pfvr::IFrcSnapshot *snapshotStatus = nullptr;
-        if (owner_ &&
-            SUCCEEDED(owner_->QueryInterface(pfvr::frcSnapshotId,
-                                             reinterpret_cast<void **>(&snapshotStatus)))) {
-            snapshotStatus->Read(&snapshot);
-            snapshotStatus->Release();
-        }
-        pfvr::OsdText osd{};
-        pfvr::formatOsd(snapshot, counters, pfvr::osdDisplayHz(), osd);
-        wchar_t text[2048]{};
-        StringCchPrintfW(
-            text, 1024,
-            L"PolarisFlow FRC\r\n\r\n"
-            L"Interpolation: %ls\r\n"
-            L"Backend: %ls%ls\r\n"
-            L"Transport: system memory NV12\r\n"
-            L"Rate: %d/%d -> %d/%d fps\r\n"
-            L"Frames in %llu, out %llu, dropped %llu\r\n\r\n"
-            L"Set POLARISFLOW_FRC=1 before launching the player to enable synthesis.\r\n"
-            L"Reopen this page to refresh.",
-            counters.interpolation ? L"on" : L"off", counters.backend,
-            counters.accelerated ? L" (GPU)" : L"", counters.sourceNum, counters.sourceDen,
-            counters.targetNum, counters.targetDen,
-            static_cast<unsigned long long>(counters.framesIn),
-            static_cast<unsigned long long>(counters.framesOut),
-            static_cast<unsigned long long>(counters.dropped));
-        StringCchCatW(text, 2048, L"\r\n");
-        StringCchCatW(text, 2048, osd.lines[0]);
-        StringCchCatW(text, 2048, L"\r\n");
-        StringCchCatW(text, 2048, osd.lines[1]);
-        StringCchCatW(text, 2048, L"\r\n");
-        StringCchCatW(text, 2048, osd.lines[2]);
-        StringCchCatW(text, 2048, L"\r\n");
-        StringCchCatW(text, 2048, osd.lines[3]);
-        window_ = CreateWindowExW(0, L"STATIC", text, WS_CHILD | SS_LEFT | SS_NOPREFIX, rect->left,
-                                  rect->top, rect->right - rect->left, rect->bottom - rect->top,
-                                  parent, nullptr, nullptr, nullptr);
+        const int width = rect->right - rect->left;
+        const int height = rect->bottom - rect->top;
+        window_ = CreateWindowExW(0, L"PolarisFlowPage", L"", WS_CHILD | WS_VISIBLE, rect->left,
+                                  rect->top, width, height, parent, nullptr,
+                                  GetModuleHandleW(nullptr), this);
         if (!window_)
             return E_FAIL;
-        SendMessageW(window_, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        pfvr::IFrcControl *control = nullptr;
+        if (owner_ &&
+            SUCCEEDED(owner_->QueryInterface(pfvr::frcControlId,
+                                             reinterpret_cast<void **>(&control))) &&
+            control) {
+            draft_ = new (std::nothrow) pfvr::PageDraft();
+            if (draft_)
+                draft_->Load(control);
+            control->Release();
+        }
+        const DWORD base = WS_CHILD | WS_VISIBLE;
+        overview_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 8,
+                                    width - 16, 120, window_, nullptr, nullptr, nullptr);
+        enabledBox_ = CreateWindowExW(
+            0, L"BUTTON", L"Interpolation", base | BS_AUTOCHECKBOX, 8, 134, 150, 22, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1001)), nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Radius:", base, 170, 136, 50, 20, window_, nullptr,
+                        nullptr, nullptr);
+        radiusBox_ = CreateWindowExW(
+            0, L"COMBOBOX", L"", base | CBS_DROPDOWNLIST, 222, 134, 60, 140, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1002)), nullptr, nullptr);
+        for (int value = 1; value <= 8; ++value) {
+            wchar_t item[8]{};
+            swprintf_s(item, L"%d", value);
+            SendMessageW(radiusBox_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        }
+        lockRadius_ = CreateWindowExW(
+            0, L"BUTTON", L"Lock radius", base | BS_AUTOCHECKBOX, 300, 134, 110, 22, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1004)), nullptr, nullptr);
+        lockEnabled_ = CreateWindowExW(
+            0, L"BUTTON", L"Lock interpolation", base | BS_AUTOCHECKBOX, 8, 160, 150, 22, window_,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(1003)), nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Apply", base | BS_PUSHBUTTON, 8, 192, 80, 26, window_,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(2001)), nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cancel", base | BS_PUSHBUTTON, 96, 192, 80, 26, window_,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(2002)), nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Defaults", base | BS_PUSHBUTTON, 184, 192, 90, 26,
+                        window_,
+                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(2003)), nullptr, nullptr);
+        statusText_ = CreateWindowExW(0, L"STATIC", L"", base | SS_LEFT | SS_NOPREFIX, 8, 226,
+                                      width - 16, 70, window_, nullptr, nullptr, nullptr);
+        for (HWND controlWindow : {overview_, enabledBox_, radiusBox_, lockEnabled_, lockRadius_,
+                                   statusText_})
+            SendMessageW(controlWindow, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        for (HWND button : {GetDlgItem(window_, 2001), GetDlgItem(window_, 2002),
+                            GetDlgItem(window_, 2003)})
+            SendMessageW(button, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        refreshPanel();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Deactivate() override {
         if (window_)
             DestroyWindow(window_);
         window_ = nullptr;
+        delete draft_;
+        draft_ = nullptr;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Show(UINT command) override {
@@ -1820,16 +1853,167 @@ class Page final : public IPropertyPage {
     HRESULT STDMETHODCALLTYPE Move(LPCRECT rect) override {
         if (!rect || !window_)
             return E_POINTER;
-        return MoveWindow(window_, rect->left, rect->top, rect->right - rect->left,
-                          rect->bottom - rect->top, TRUE)
-                   ? S_OK
-                   : E_FAIL;
+        const int width = rect->right - rect->left;
+        if (!MoveWindow(window_, rect->left, rect->top, width, rect->bottom - rect->top, TRUE))
+            return E_FAIL;
+        if (overview_)
+            MoveWindow(overview_, 8, 8, width - 16, 120, TRUE);
+        if (statusText_)
+            MoveWindow(statusText_, 8, 226, width - 16, 70, TRUE);
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE IsPageDirty() override { return S_FALSE; }
     HRESULT STDMETHODCALLTYPE Apply() override { return S_OK; }
     HRESULT STDMETHODCALLTYPE Help(LPCOLESTR) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE TranslateAccelerator(MSG *) override { return S_FALSE; }
 };
+
+LRESULT CALLBACK Page::panelProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_CREATE) {
+        auto *create = reinterpret_cast<CREATESTRUCTW *>(lparam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return 0;
+    }
+    auto *self = reinterpret_cast<Page *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self)
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    if (message == WM_COMMAND) {
+        const int id = LOWORD(wparam);
+        if (id == 1001 && self->draft_) {
+            self->draft_->setEnabled(SendMessageW(self->enabledBox_, BM_GETCHECK, 0, 0) ==
+                                     BST_CHECKED);
+            self->refreshPanel();
+            return 0;
+        }
+        if (id == 1002 && self->draft_ && HIWORD(wparam) == CBN_SELCHANGE) {
+            const int index =
+                static_cast<int>(SendMessageW(self->radiusBox_, CB_GETCURSEL, 0, 0));
+            if (index >= 0)
+                self->draft_->setRadius(static_cast<std::uint32_t>(index + 1));
+            self->refreshPanel();
+            return 0;
+        }
+        if (id == 1003 && self->draft_) {
+            self->draft_->setLock(
+                pfvr::PageDraft::lockEnabled,
+                SendMessageW(self->lockEnabled_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            self->refreshPanel();
+            return 0;
+        }
+        if (id == 1004 && self->draft_) {
+            self->draft_->setLock(
+                pfvr::PageDraft::lockRadius,
+                SendMessageW(self->lockRadius_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            self->refreshPanel();
+            return 0;
+        }
+        if (id == 2001) {
+            self->applyDraft();
+            return 0;
+        }
+        if (id == 2002) {
+            if (self->draft_)
+                self->draft_->Cancel();
+            self->refreshPanel();
+            return 0;
+        }
+        if (id == 2003) {
+            if (self->draft_)
+                self->draft_->Defaults();
+            self->refreshPanel();
+            return 0;
+        }
+    }
+    if (message == WM_ERASEBKGND) {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        FillRect(reinterpret_cast<HDC>(wparam), &client,
+                 reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1));
+        return 1;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+void Page::syncControls() {
+    if (!draft_)
+        return;
+    SendMessageW(enabledBox_, BM_SETCHECK,
+                 draft_->draft().enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(radiusBox_, CB_SETCURSEL, draft_->draft().radius - 1, 0);
+    SendMessageW(lockEnabled_, BM_SETCHECK,
+                 draft_->locked(pfvr::PageDraft::lockEnabled) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(lockRadius_, BM_SETCHECK,
+                 draft_->locked(pfvr::PageDraft::lockRadius) ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(enabledBox_, !draft_->locked(pfvr::PageDraft::lockEnabled));
+    EnableWindow(radiusBox_, !draft_->locked(pfvr::PageDraft::lockRadius));
+}
+
+void Page::refreshPanel() {
+    syncControls();
+    if (!draft_) {
+        SetWindowTextW(overview_, L"No IFrcControl interface on this filter.");
+        return;
+    }
+    pfvr::FrcCounters counters{};
+    pfvr::IFrcStatus *status = nullptr;
+    if (owner_ &&
+        SUCCEEDED(owner_->QueryInterface(pfvr::frcStatusId,
+                                         reinterpret_cast<void **>(&status))) &&
+        status) {
+        status->Read(&counters);
+        status->Release();
+    }
+    pfvr::FrcHealthV1 health{};
+    health.size = 0;
+    pfvr::IFrcControl *control = nullptr;
+    if (owner_ &&
+        SUCCEEDED(owner_->QueryInterface(pfvr::frcControlId,
+                                         reinterpret_cast<void **>(&control))) &&
+        control) {
+        control->GetHealth(&health);
+        control->Release();
+    }
+    const wchar_t *sources[] = {L"default", L"saved", L"environment", L"control"};
+    const wchar_t *source =
+        draft_->active().source < 4 ? sources[draft_->active().source] : L"unknown";
+    wchar_t healthText[160]{};
+    if (health.fallbackActive)
+        swprintf_s(healthText, L"FALLBACK (%ls)", health.reason);
+    else
+        wcscpy_s(healthText, L"ok");
+    wchar_t text[1600]{};
+    swprintf_s(
+        text,
+        L"PolarisFlow FRC   revision %u   source %ls\r\n"
+        L"Active: enabled=%ls radius=%u    Draft: enabled=%ls radius=%u%ls\r\n"
+        L"Backend: %ls   Rate: %d/%d -> %d/%d fps\r\n"
+        L"Frames in/out/dropped: %llu / %llu / %llu\r\n"
+        L"Health: %ls\r\n\r\n"
+        L"Apply commits enabled/radius at the next frame pair. GPU or mode changes\r\n"
+        L"need a reconnect and are refused without changing the active config.",
+        draft_->active().revision, source, draft_->active().config.enabled ? L"on" : L"off",
+        draft_->active().config.radius, draft_->draft().enabled ? L"on" : L"off",
+        draft_->draft().radius, draft_->dirty() ? L"   [modified]" : L"",
+        draft_->capabilities().backend, counters.sourceNum, counters.sourceDen,
+        counters.targetNum, counters.targetDen,
+        static_cast<unsigned long long>(counters.framesIn),
+        static_cast<unsigned long long>(counters.framesOut),
+        static_cast<unsigned long long>(counters.dropped), healthText);
+    SetWindowTextW(overview_, text);
+    wchar_t statusLine[512]{};
+    swprintf_s(statusLine, L"%ls%ls%ls", draft_->status(),
+               draft_->validation().reason[0] ? L"  |  " : L"",
+               draft_->validation().reason[0] ? draft_->validation().reason : L"");
+    SetWindowTextW(statusText_, statusLine);
+}
+
+void Page::applyDraft() {
+    if (!draft_)
+        return;
+    draft_->Apply();
+    refreshPanel();
+}
 
 HRESULT Filter::QueryInterface(REFIID iid, void **out) {
     if (!out)
