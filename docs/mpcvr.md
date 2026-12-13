@@ -2,6 +2,8 @@
 
 目标是先在 Windows x64 验证 DirectShow 生命周期和原始时间戳，再接入 RX 590 上的运动估计。**本预览不会向播放器插入 PolarisFlow 生成帧。** 原有渲染器的缩放、色彩、增强和插帧设置仍然有效。做基线测试时先关闭其他插帧。
 
+插帧的接入点已经单独决策：后续走独立 DirectShow 变换滤镜，本适配器保持只读诊断定位。见 [v0.4 计划](plan-v0.4.md) 的 D1 决策。
+
 ## 已安装 x64 MPC Video Renderer 时
 
 如果已拿到预览包，解压到固定目录，跳到第二段命令。自行编译需要 Git、CMake 3.21+、Visual Studio 2022 C++ 桌面开发工具及 Windows SDK。用 Python 3.10+ 运行额外的源码检查。
