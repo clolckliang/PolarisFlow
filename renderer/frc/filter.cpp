@@ -455,6 +455,16 @@ class OutputPin final : public PinBase {
 
     HRESULT deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end);
     HRESULT forward(IMediaSample *sample);
+    HRESULT forwardFlush(bool begin) {
+        IPin *downstream = peer();
+        if (!downstream)
+            return VFW_E_NOT_CONNECTED;
+        return begin ? downstream->BeginFlush() : downstream->EndFlush();
+    }
+    HRESULT forwardNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
+        IPin *downstream = peer();
+        return downstream ? downstream->NewSegment(start, stop, rate) : VFW_E_NOT_CONNECTED;
+    }
     void beginStream();
     void endStream();
     void setGeometry(int width, int height, int stride) {
@@ -508,16 +518,39 @@ class Filter final : public IBaseFilter {
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
     void onFlush(bool begin);
-    void onNewSegment();
+    void onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate);
     HRESULT configure(const AM_MEDIA_TYPE *type);
     void counters(pfvr::FrcCounters &out) const;
     void logProgress();
     void autoWire();
     bool tryAutoWireOnce();
+#ifdef PF_RENDERER_MODE
+    HRESULT ensureInner();
+    HRESULT findInnerInput();
+    void forwardState(FILTER_STATE state);
+#endif
     bool enabled() const { return enabled_; }
 
     InputPin *input() const { return input_; }
     OutputPin *output() const { return output_; }
+    // A renderer exposes its input pin only; the output pin feeds MPC-VR and is
+    // deliberately invisible to the player's graph builder.
+    int pinCount() const {
+#ifdef PF_RENDERER_MODE
+        return 1;
+#else
+        return 2;
+#endif
+    }
+    IPin *pinAt(int index) const {
+        if (index == 0)
+            return input_;
+#ifndef PF_RENDERER_MODE
+        if (index == 1)
+            return output_;
+#endif
+        return nullptr;
+    }
     const AM_MEDIA_TYPE *advertised() const {
         const AM_MEDIA_TYPE *type = output_ ? output_->mediaType() : nullptr;
         return type ? type : (input_ ? input_->mediaType() : nullptr);
@@ -542,6 +575,11 @@ class Filter final : public IBaseFilter {
     AM_MEDIA_TYPE *accepted_ = nullptr;
     bool autoWireTried_ = false;
     std::atomic<bool> wireWatchStarted_{false};
+#ifdef PF_RENDERER_MODE
+    IBaseFilter *inner_ = nullptr;
+    IPin *innerIn_ = nullptr;
+    bool wiring_ = false;
+#endif
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
     bool logged_ = false;
@@ -705,8 +743,8 @@ HRESULT PinBase::EndFlush() {
     return S_OK;
 }
 
-HRESULT PinBase::NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) {
-    owner_->onNewSegment();
+HRESULT PinBase::NewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
+    owner_->onNewSegment(start, stop, rate);
     return S_OK;
 }
 
@@ -951,6 +989,12 @@ Filter::Filter() {
 Filter::~Filter() {
     pipeline_.reset();
     freeType(accepted_);
+#ifdef PF_RENDERER_MODE
+    if (innerIn_)
+        innerIn_->Release();
+    if (inner_)
+        inner_->Release();
+#endif
     input_->Release();
     output_->Release();
     if (clock_)
@@ -1158,7 +1202,24 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
     if (!out)
         return E_POINTER;
     *out = nullptr;
+#ifdef PF_RENDERER_MODE
+    // The player talks to MPC-VR directly for the video window, aspect ratio and
+    // event handling; our filter only owns the input pin and the frame pump.
+    if (iid == IID_IVideoWindow || iid == IID_IBasicVideo || iid == IID_IBasicVideo2 ||
+        iid == IID_IMediaEvent || iid == IID_IQualityControl || iid == IID_IAMFilterMiscFlags) {
+        if (SUCCEEDED(ensureInner())) {
+            const HRESULT delegated = inner_->QueryInterface(iid, out);
+            if (SUCCEEDED(delegated))
+                return delegated;
+        }
+        return E_NOINTERFACE;
+    }
+#endif
     if (iid == IID_ISpecifyPropertyPages) {
+#ifdef PF_RENDERER_MODE
+        if (SUCCEEDED(ensureInner()) && SUCCEEDED(inner_->QueryInterface(iid, out)))
+            return S_OK;
+#endif
         *out = static_cast<ISpecifyPropertyPages *>(new (std::nothrow) Pages);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -1211,9 +1272,84 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
     }
     if (!accepted_)
         accepted_ = cloneType(type);
+#ifdef PF_RENDERER_MODE
+    if (!wiring_ && accepted_ && !output_->peer()) {
+        wiring_ = true;
+        if (SUCCEEDED(ensureInner()) && SUCCEEDED(findInnerInput())) {
+            const HRESULT wired = output_->connectDownstream(innerIn_, accepted_);
+            wchar_t line[200]{};
+            StringCchPrintfW(line, 200, L"renderer: inner connect hr=0x%08lX",
+                             static_cast<unsigned long>(wired));
+            noteEvent(line);
+        }
+        wiring_ = false;
+    }
+#else
     autoWire();
+#endif
     return S_OK;
 }
+
+#ifdef PF_RENDERER_MODE
+HRESULT Filter::ensureInner() {
+    if (inner_)
+        return S_OK;
+    const auto create = [&](REFCLSID classId) {
+        return CoCreateInstance(classId, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter,
+                                reinterpret_cast<void **>(&inner_));
+    };
+    HRESULT hr = create(pfvr::backendId);
+    if (hr == REGDB_E_CLASSNOTREG)
+        hr = create(pfvr::stockId);
+    if (FAILED(hr)) {
+        inner_ = nullptr;
+        noteEvent(L"renderer: MPC Video Renderer is not registered");
+        return hr;
+    }
+    noteEvent(L"renderer: MPC Video Renderer created");
+    return S_OK;
+}
+
+HRESULT Filter::findInnerInput() {
+    if (innerIn_)
+        return S_OK;
+    if (!inner_)
+        return E_FAIL;
+    IEnumPins *pins = nullptr;
+    if (FAILED(inner_->EnumPins(&pins)) || !pins)
+        return E_FAIL;
+    IPin *pin = nullptr;
+    ULONG got = 0;
+    while (pins->Next(1, &pin, &got) == S_OK && pin) {
+        PIN_DIRECTION direction{};
+        pin->QueryDirection(&direction);
+        if (direction == PINDIR_INPUT) {
+            innerIn_ = pin;
+            noteEvent(L"renderer: inner input pin found");
+            break;
+        }
+        pin->Release();
+        pin = nullptr;
+    }
+    pins->Release();
+    return innerIn_ ? S_OK : E_FAIL;
+}
+
+void Filter::forwardState(FILTER_STATE state) {
+    if (FAILED(ensureInner()))
+        return;
+    IMediaFilter *media = nullptr;
+    if (FAILED(inner_->QueryInterface(IID_IMediaFilter, reinterpret_cast<void **>(&media))) ||
+        !media)
+        return;
+    switch (state) {
+    case State_Stopped: media->Stop(); break;
+    case State_Paused: media->Pause(); break;
+    case State_Running: media->Run(0); break;
+    }
+    media->Release();
+}
+#endif
 
 // Some players connect the decoder to our input and then leave the output
 // dangling. With POLARISFLOW_FRC_AUTOWIRE set the filter finishes the job:
@@ -1424,11 +1560,15 @@ void Filter::onFlush(bool begin) {
     flushing_ = begin;
     if (pipeline_)
         pipeline_->reset();
+    if (output_)
+        output_->forwardFlush(begin);
 }
 
-void Filter::onNewSegment() {
+void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
     if (pipeline_)
         pipeline_->reset();
+    if (output_)
+        output_->forwardNewSegment(start, stop, rate);
 }
 
 HRESULT Filter::Stop() {
@@ -1437,6 +1577,9 @@ HRESULT Filter::Stop() {
         pipeline_->reset();
     if (output_)
         output_->endStream();
+#ifdef PF_RENDERER_MODE
+    forwardState(State_Stopped);
+#endif
     return S_OK;
 }
 
@@ -1444,6 +1587,9 @@ HRESULT Filter::Pause() {
     state_ = State_Paused;
     if (output_)
         output_->beginStream();
+#ifdef PF_RENDERER_MODE
+    forwardState(State_Paused);
+#endif
     return S_OK;
 }
 
@@ -1451,6 +1597,9 @@ HRESULT Filter::Run(REFERENCE_TIME) {
     state_ = State_Running;
     if (output_)
         output_->beginStream();
+#ifdef PF_RENDERER_MODE
+    forwardState(State_Running);
+#endif
     return S_OK;
 }
 
@@ -1467,6 +1616,17 @@ HRESULT Filter::SetSyncSource(IReferenceClock *clock) {
     if (clock_)
         clock_->Release();
     clock_ = clock;
+#ifdef PF_RENDERER_MODE
+    if (SUCCEEDED(ensureInner())) {
+        IMediaFilter *media = nullptr;
+        if (SUCCEEDED(inner_->QueryInterface(IID_IMediaFilter,
+                                             reinterpret_cast<void **>(&media))) &&
+            media) {
+            media->SetSyncSource(clock);
+            media->Release();
+        }
+    }
+#endif
     return S_OK;
 }
 
@@ -1509,13 +1669,11 @@ class PinEnum final : public IEnumPins {
             return E_POINTER;
         ULONG done = 0;
         while (done < count) {
-            if (next_ == 0)
-                pins[done] = owner_->input();
-            else if (next_ == 1)
-                pins[done] = owner_->output();
-            else
+            IPin *pin = owner_->pinAt(int(next_));
+            if (!pin)
                 break;
-            pins[done]->AddRef();
+            pins[done] = pin;
+            pin->AddRef();
             ++done;
             ++next_;
         }
@@ -1524,8 +1682,9 @@ class PinEnum final : public IEnumPins {
         return done == count ? S_OK : S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
-        next_ = next_ + count < 2 ? next_ + count : 2;
-        return next_ < 2 || count == 0 ? S_OK : S_FALSE;
+        const ULONG total = ULONG(owner_->pinCount());
+        next_ = next_ + count < total ? next_ + count : total;
+        return next_ < total || count == 0 ? S_OK : S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Reset() override {
         next_ = 0;
@@ -1557,8 +1716,10 @@ HRESULT Filter::FindPin(LPCWSTR id, IPin **pin) {
     *pin = nullptr;
     if (!wcscmp(id, pinIn) || !wcscmp(id, L"Input"))
         *pin = input_;
+#ifndef PF_RENDERER_MODE
     else if (!wcscmp(id, pinOut) || !wcscmp(id, L"Output"))
         *pin = output_;
+#endif
     if (!*pin)
         return VFW_E_NOT_FOUND;
     (*pin)->AddRef();

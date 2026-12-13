@@ -88,6 +88,19 @@ HRESULT registerFilter(bool install) {
         return hr;
     if (install) {
         REGPINTYPES types{&MEDIATYPE_Video, &MEDIASUBTYPE_NV12};
+#ifdef PF_RENDERER_MODE
+        REGFILTERPINS2 pins[1]{};
+        pins[0].cInstances = 1;
+        pins[0].nMediaTypes = 1;
+        pins[0].lpMediaType = &types;
+        REGFILTER2 filter{};
+        filter.dwVersion = 2;
+        filter.dwMerit = MERIT_PREFERRED;
+        filter.cPins2 = 1;
+        filter.rgPins2 = pins;
+        hr = mapper->RegisterFilter(pfvr::rendererId, L"PolarisFlow Renderer", nullptr,
+                                    &CLSID_LegacyAmFilterCategory, nullptr, &filter);
+#else
         REGFILTERPINS2 pins[2]{};
         pins[0].cInstances = 1;
         pins[0].nMediaTypes = 1;
@@ -103,8 +116,13 @@ HRESULT registerFilter(bool install) {
         filter.rgPins2 = pins;
         hr = mapper->RegisterFilter(pfvr::frcId, L"PolarisFlow FRC", nullptr,
                                     &CLSID_LegacyAmFilterCategory, nullptr, &filter);
+#endif
     } else {
+#ifdef PF_RENDERER_MODE
+        hr = mapper->UnregisterFilter(&CLSID_LegacyAmFilterCategory, nullptr, pfvr::rendererId);
+#else
         hr = mapper->UnregisterFilter(&CLSID_LegacyAmFilterCategory, nullptr, pfvr::frcId);
+#endif
         if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
             hr = S_OK;
     }
@@ -144,7 +162,11 @@ STDAPI DllGetClassObject(REFCLSID cls, REFIID iid, void **out) {
     if (!out)
         return E_POINTER;
     *out = nullptr;
-    if (cls != pfvr::frcId && cls != pfvr::frcPageId)
+    if (cls != pfvr::frcId && cls != pfvr::frcPageId
+#ifdef PF_RENDERER_MODE
+        && cls != pfvr::rendererId
+#endif
+    )
         return CLASS_E_CLASSNOTAVAILABLE;
     auto *factory = new (std::nothrow) Factory(cls == pfvr::frcPageId);
     if (!factory)
@@ -158,7 +180,11 @@ STDAPI DllRegisterServer() {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     HRESULT hr = registerClass(pfvr::frcPageId, true);
     if (SUCCEEDED(hr))
+#ifdef PF_RENDERER_MODE
+        hr = registerClass(pfvr::rendererId, true);
+#else
         hr = registerClass(pfvr::frcId, true);
+#endif
     note(L"register class", hr);
     if (SUCCEEDED(hr)) {
         // Filter-list registration is optional: a player can add the filter by CLSID.
@@ -173,7 +199,12 @@ STDAPI DllRegisterServer() {
 STDAPI DllUnregisterServer() {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     note(L"unregister filter", registerFilter(false));
-    HRESULT hr = registerClass(pfvr::frcId, false);
+    HRESULT hr =
+#ifdef PF_RENDERER_MODE
+        registerClass(pfvr::rendererId, false);
+#else
+        registerClass(pfvr::frcId, false);
+#endif
     if (SUCCEEDED(hr))
         hr = registerClass(pfvr::frcPageId, false);
     note(L"unregister class", hr);

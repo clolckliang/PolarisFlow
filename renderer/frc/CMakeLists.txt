@@ -15,6 +15,21 @@ target_compile_definitions(pf-frc PRIVATE NOMINMAX UNICODE _UNICODE)
 # The exports come from the .def file, so MSVC asks for PRIVATE on each one.
 target_link_options(pf-frc PRIVATE /IGNORE:4104)
 
+# Video renderer build: same core, but the filter exposes one input pin and
+# drives MPC-VR itself, so the player only ever sees a renderer.
+add_library(pf-frc-renderer MODULE entry.cpp filter.cpp pipeline.cpp schedule.cpp
+            PolarisFlowFRC.def)
+set_target_properties(pf-frc-renderer PROPERTIES PREFIX "" OUTPUT_NAME PolarisFlowRenderer
+                      SUFFIX ".ax")
+target_compile_definitions(pf-frc-renderer PRIVATE PF_RENDERER_MODE NOMINMAX UNICODE _UNICODE)
+target_include_directories(pf-frc-renderer PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/renderer
+  ${CMAKE_SOURCE_DIR}/include)
+target_compile_features(pf-frc-renderer PRIVATE cxx_std_20)
+target_link_libraries(pf-frc-renderer PRIVATE polaris ole32 oleaut32 uuid strmiids user32)
+target_link_options(pf-frc-renderer PRIVATE /IGNORE:4104)
+
 if(BUILD_TESTING)
   add_executable(pf-frc-check ${CMAKE_SOURCE_DIR}/tests/filter_graph.cpp)
   target_link_libraries(pf-frc-check PRIVATE pf-frc-core)
@@ -31,4 +46,17 @@ if(BUILD_TESTING)
   target_link_libraries(pf-frc-mpcvr-check PRIVATE pf-frc-core)
   target_compile_definitions(pf-frc-mpcvr-check PRIVATE NOMINMAX UNICODE _UNICODE)
   add_test(NAME filter-mpcvr COMMAND pf-frc-mpcvr-check)
+
+  add_executable(pf-frc-renderer-check ${CMAKE_SOURCE_DIR}/tests/filter_renderer.cpp
+                 filter.cpp pipeline.cpp schedule.cpp)
+  target_compile_definitions(pf-frc-renderer-check PRIVATE PF_RENDERER_MODE NOMINMAX UNICODE
+                             _UNICODE)
+  target_include_directories(pf-frc-renderer-check PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/renderer
+    ${CMAKE_SOURCE_DIR}/include)
+  target_compile_features(pf-frc-renderer-check PRIVATE cxx_std_20)
+  target_link_libraries(pf-frc-renderer-check PRIVATE polaris ole32 oleaut32 uuid strmiids
+                        user32)
+  add_test(NAME filter-renderer COMMAND pf-frc-renderer-check)
 endif()
