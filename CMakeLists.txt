@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PolarisFlow VERSION 0.3.0 LANGUAGES CXX)
+project(PolarisFlow VERSION 0.4.0 LANGUAGES CXX)
 option(PF_VULKAN "Build the Vulkan matcher with embedded SPIR-V" OFF)
 option(PF_GPU_TESTS "Run Vulkan parity tests (requires a compute device)" OFF)
 set(CMAKE_CXX_EXTENSIONS OFF)
