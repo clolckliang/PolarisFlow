@@ -1,5 +1,7 @@
 # MPC Video Renderer 接入预览
 
+**要试播插帧，请使用 [v0.4 独立滤镜](playback.md)。** 以下内容只涉及旧版观察适配器。
+
 目标是先在 Windows x64 验证 DirectShow 生命周期和原始时间戳，再接入 RX 590 上的运动估计。**本预览不会向播放器插入 PolarisFlow 生成帧。** 原有渲染器的缩放、色彩、增强和插帧设置仍然有效。做基线测试时先关闭其他插帧。
 
 ## 已安装 x64 MPC Video Renderer 时

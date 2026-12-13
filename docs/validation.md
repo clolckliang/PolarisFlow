@@ -1,4 +1,14 @@
-# PolarisFlow v0.3 验证记录
+# PolarisFlow 验证记录
+
+## v0.4 流处理和播放器接入
+
+Linux Release 的纯 CPU 构建通过 4 项测试。ASan 和 UBSan 构建也通过 4 项，未启用泄漏检查。开启 Vulkan、GPU 测试和 MPC-VR 选项后通过 8 项，设备为软件 Vulkan llvmpipe（LLVM 19.1.7）。两个 SPIR-V 均通过 spirv-val。覆盖 24 和 24000/1001 的时序、变帧率、切镜保持、取消、片尾、后端失效和不同的 NV12 行跨度。
+
+独立复核 64×32 的两张灰度样本，起点为 0 和 416667，结束于 833333，单位为 100 ns。输入 Y 值 40 和 46。在流核心中，blend 和软件 Vulkan balanced 均输出 5 张，起点为 0、166667、333333、500000、666667，Y 值为 40、42、45、46、46。
+
+Windows x64 的 CPU 和 Vulkan 滤镜及检查程序已交叉编译。尚未运行 Windows COM 测试、原版 MPC-VR 连接和 PotPlayer 实播。按[实机步骤](playback.md)分别记录各项结果。以下 v0.3 画质数据仅供离线算法对照。
+
+## v0.3 离线结果
 
 [构建与使用](../README.md) · [算法设计](design.md) · [完整测量输出](results-v03.txt) · [v0.2 历史记录](https://github.com/clolckliang/PolarisFlow/blob/7a1730c941941429584d9e1d42c3e18ec546985c/docs/validation.md)
 

@@ -2,9 +2,11 @@
 
 面向 **Radeon RX 590 8GB（Polaris）** 的视频插帧实验项目。目标是在 Windows 上用 PotPlayer 播放电影，先在 1080p 源分辨率完成插帧，再由 MPC Video Renderer 输出到 4K 显示器。优先解决人物轮廓重影、镜头平移抖动和切镜混帧。
 
-**v0.3 离线核心** 支持双向半像素匹配、多尺度运动搜索和 Vulkan NV12 合成。默认 balanced，快速横移可试 pyramid。用 [pf-bench](apps/benchmark.cpp) 测量本机耗时。尚未在 RX 590 上实测。
+**v0.4 播放器实验** 新增独立的 x64 DirectShow 滤镜 PolarisFlowFRC.ax。它接收系统内存中的逐行 NV12，按输入时间戳生成 60 或 59.94 fps 样本，再送给 MPC-VR。默认关闭插帧。请先看 [Windows 免注册自检、PotPlayer 配置与卸载](docs/playback.md)。尚待 Windows 实播验证。
 
-**播放器状态** 保留 [v0.2 MPC-VR 接入预览](docs/mpcvr.md) 的只读属性页和可选 PTS 观察器。当前适配器不向播放器插帧。需要旧接口时切换到 [archive/v0.2-preview](https://github.com/clolckliang/PolarisFlow/tree/archive/v0.2-preview)。新 CLI 以 `--vulkan` 取代旧的着色器路径，旧画质对照使用 `--mode=reference`。
+**离线核心** 支持双向半像素匹配、多尺度运动搜索和 Vulkan NV12 合成。默认 balanced，快速横移可试 pyramid。用 [pf-bench](apps/benchmark.cpp) 测量本机耗时。尚未在 RX 590 上实测。
+
+**旧版观察工具** 保留 [v0.2 MPC-VR 接入预览](docs/mpcvr.md) 的只读属性页和可选 PTS 观察器。当前适配器不向播放器插帧。需要旧接口时切换到 [archive/v0.2-preview](https://github.com/clolckliang/PolarisFlow/tree/archive/v0.2-preview)。新 CLI 以 `--vulkan` 取代旧的着色器路径，旧画质对照使用 `--mode=reference`。
 
 [算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md)
 
@@ -124,6 +126,7 @@ ctest --test-dir build-vk -V
 
 | 文件 | 职责 |
 | --- | --- |
+| [播放器滤镜](player/filter.cpp)、[送帧](player/delivery.cpp) 和 [流调度](src/stream.cpp) | NV12 协商、按时间戳插帧、重置与片尾 |
 | [适配器](renderer/host.cpp) 和 [后端准备脚本](renderer/prepare.py) | DirectShow 聚合、属性页及可选时间戳观察 |
 | [MVUtensils 对照](tools/compare_mvu.py) | 在相同的留出帧上比较整像素、半像素和重叠块 |
 | [flow.hpp](include/polaris/flow.hpp) 和 [flow.cpp](src/flow.cpp) | 帧率调度、帧对、切镜和旧参考路径 |

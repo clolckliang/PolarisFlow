@@ -6,7 +6,7 @@
 
 围绕 Windows、RX 590 8GB、PotPlayer 和 MPC Video Renderer 开发视频插帧。第一目标是高质量的 1080p 24/30 → 60 fps，兼顾 24000/1001 → 60000/1001。4K 指显示输出，原生 4K 插帧另行验证。优先保留片源细节、运动边界和正确的切镜时序。
 
-当前交付物是 C++20 离线 NV12 转换器、可选 Vulkan 运动搜索与合成及 Windows D3D11 能力探针。可选的 [MPC-VR 接入预览](docs/mpcvr.md) 提供 DirectShow 适配器和输入 PTS 观察。播放器插帧、P010/HDR 和神经网络融合仍在规划中。查看[设计说明](docs/design.md)了解取舍。需要引入外部库或权重时，记录来源、版本、许可、硬件要求和无该依赖时的行为。
+当前交付物是 C++20 离线 NV12 转换器、可选 Vulkan 运动搜索与合成及 Windows D3D11 能力探针。可选的 [MPC-VR 接入预览](docs/mpcvr.md) 提供 DirectShow 适配器和输入 PTS 观察。v0.4 的[独立滤镜](docs/playback.md)处理系统内存 NV12。尚待 Windows 实播验证。P010/HDR、D3D11 共享表面和神经网络融合仍在规划中。查看[设计说明](docs/design.md)了解取舍。需要引入外部库或权重时，记录来源、版本、许可、硬件要求和无该依赖时的行为。
 
 ## 从哪里开始修改
 
@@ -18,6 +18,7 @@
 | 运动搜索 | [Matcher 接口](include/polaris/flow.hpp)、[CpuMatcher](src/search.cpp)、[多尺度搜索](src/pyramid.cpp) | 位移正负、SAD、平局、右下残块 |
 | Vulkan 资源与着色器 | [主机端](src/vulkan.cpp)、[计算端](shaders/sad.comp) | 布局、同步、资源寿命及 CPU 对照 |
 | 切镜、置信度和合成 | [Pair](src/flow.cpp)、[投影](src/synthesis.cpp)、[共享内核](shaders/warp.inc) | 静止、平移、遮挡、UV 顺序和留出帧画质 |
+| 播放器插帧 | [流处理](src/stream.cpp)、[协商](player/filter.cpp)、[样本传递](player/delivery.cpp) | 默认透传。检查跨距、PTS、背压、seek、flush、EOS 和后端失效 |
 | 渲染器接入 | [host.cpp](renderer/host.cpp)、[prepare.py](renderer/prepare.py)、[probe.hpp](renderer/probe.hpp) | 不改子模块工作树和已安装 MPC-VR 的 CLSID。默认不采集时间戳，不注入帧 |
 | Windows 视频能力 | [pf-probe](apps/d3d11_probe.c) | 区分枚举成功、创建成功和实际处理成功 |
 | 工程与命令行 | [CMake](CMakeLists.txt)、[cli.py](tests/cli.py)、[自动构建](.github/workflows/build.yml) | 默认 CPU 路径、可选依赖、输入输出保护 |
@@ -36,6 +37,7 @@
 
 | 变更范围 | 对应检查 |
 | --- | --- |
+| DirectShow 插帧 | 运行 stream 和可选 stream-gpu。Windows 执行 directshow-stream 和可选 directshow-vulkan，有原版 x64 渲染器时另跑 pf-frc-check --mpcvr。分开记录连接及实播结果 |
 | MPC-VR | 初始化子模块，开启 PF_MPCVR，运行 edition-timing 和 edition-overlay。Windows 另跑 adapter-com，有后端时检查 --backend 和实播 |
 | 说明文档 | 核对相对链接、文件名大小写、命令与预期帧数，执行 `git diff --check` |
 | C++ 核心和 CLI | 构建 Release，执行 `core`、`cli`，在 [tests/core.cpp](tests/core.cpp) 或命令行测试中增加能复现问题的样例 |
