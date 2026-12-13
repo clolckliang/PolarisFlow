@@ -1283,8 +1283,11 @@ SinkResult OutputPin::forward(IMediaSample *sample, std::uint64_t gen) {
             length = sample->GetActualDataLength();
         const long long qpcMs =
             frequency.QuadPart ? before.QuadPart * 1000 / frequency.QuadPart : 0;
+        REFERENCE_TIME presentStart = 0, presentStop = 0;
+        if (FAILED(sample->GetTime(&presentStart, &presentStop)))
+            presentStart = 0;
         trace().add(tracePresent, owner()->traceId(), qpcMs, lumaMean(View(data, std::size_t(length))),
-                    0);
+                    presentStart);
     }
     sample->Release();
     if (hr == S_OK)
@@ -2559,5 +2562,4 @@ HRESULT createPage(REFIID iid, void **out) {
     return hr;
 }
 } // namespace pfvr
-
 
