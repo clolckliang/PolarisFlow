@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 帧率、时间和片尾 | [Cadence](src/flow.cpp)、[转换循环](apps/convert.cpp) | 有理数长期无漂移、首尾、非整数倍率 |
 | 运动搜索 | [Matcher 接口](include/polaris/flow.hpp)、[CpuMatcher](src/search.cpp)、[多尺度搜索](src/pyramid.cpp) | 位移正负、SAD、平局、右下残块 |
-| Vulkan 资源与着色器 | [主机端](src/vulkan.cpp)、[计算端](shaders/sad.comp) | 布局、同步、资源寿命及 CPU 对照 |
+| Vulkan 资源与着色器 | [主机端](src/vulkan.cpp)、[计算端](shaders/sad.comp)、[合并](shaders/merge.comp) | 布局、同步、资源寿命及 CPU 对照 |
 | 切镜、置信度和合成 | [Pair](src/flow.cpp)、[投影](src/synthesis.cpp)、[共享内核](shaders/warp.inc) | 静止、平移、遮挡、UV 顺序和留出帧画质 |
 | 渲染器接入 | [host.cpp](renderer/host.cpp)、[prepare.py](renderer/prepare.py)、[probe.hpp](renderer/probe.hpp) | 不改子模块工作树和已安装 MPC-VR 的 CLSID。默认不采集时间戳，不注入帧 |
 | 插帧滤镜 | [frc/](renderer/frc/)、[filter_graph.cpp](tests/filter_graph.cpp)、[filter_graph_io.cpp](tests/filter_graph_io.cpp) | 开启 `PF_FRC`，跑 `filter-graph`、`filter-dll` 与 `filter-graph-io`；默认透传，只有 `POLARISFLOW_FRC=1` 才插帧，输入必须逐行 NV12。安装与实播步骤见 [frc-quickstart](docs/frc-quickstart.md) 与 [install_frc.ps1](tools/install_frc.ps1) |
@@ -40,7 +40,7 @@
 | MPC-VR | 初始化子模块，开启 PF_MPCVR，运行 edition-timing 和 edition-overlay。Windows 另跑 adapter-com，有后端时检查 --backend 和实播 |
 | 说明文档 | 核对相对链接、文件名大小写、命令与预期帧数，执行 `git diff --check` |
 | C++ 核心和 CLI | 构建 Release，执行 `core`、`cli`，在 [tests/core.cpp](tests/core.cpp) 或命令行测试中增加能复现问题的样例 |
-| Vulkan 和 GLSL | 重新生成 sad.spv 和 warp.spv，运行 `gpu-parity`，记录设备名。安装 SPIR-V Tools 时分别用 spirv-val 检查两个 SPIR-V 文件 |
+| Vulkan 和 GLSL | 重新生成 sad.spv、warp.spv 和 merge.spv，运行 `gpu-parity`，记录设备名。安装 SPIR-V Tools 时分别用 spirv-val 检查；sad/warp 已验，merge 待补（默认 `gpu-parity` 不启用层级，需手工 `EXP_HIER=1` 对照） |
 | 画质或性能 | 执行[留出帧实验](docs/validation.md)，列出改动前后的差异、输入哈希、后端和配置，区分每对输入帧与每个输出帧的耗时 |
 
 提交前只暂存本次变更，检查 `git diff --cached --check` 和 `git diff --cached --stat`。遵循仓库 .clang-format，避免无关格式化。不要提交凭据、个人路径、电影片段、生成的二进制或本机探针日志。修改参数或行为时同步更新示例。报告实际执行的检查、环境和限制，软件 Vulkan 结果不能用于声明 RX 590 实时性能。

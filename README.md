@@ -27,7 +27,7 @@ flowchart TD
 
 ## Windows 快速开始
 
-在项目根目录打开 PowerShell。准备 Visual Studio 2022 的“使用 C++ 的桌面开发”组件、Windows SDK 和 CMake 3.21 或更高版本。Python 3 用于命令行测试，FFmpeg 和 FFplay 用于生成及预览样片。
+在项目根目录打开 PowerShell。准备 Visual Studio 2022 或更新版本（本机在 Visual Studio 2026 上验证）的“使用 C++ 的桌面开发”组件、Windows SDK 和 CMake 3.21 或更高版本。Python 3 用于命令行测试，FFmpeg 和 FFplay 用于生成及预览样片。
 
 ### 1. 构建 CPU 版本
 
@@ -64,7 +64,7 @@ ctest --test-dir build-vk -C Release -V
 Get-FileHash -Algorithm SHA256 -Path build/cpu.nv12,build/gpu.nv12
 ```
 
-检查 `Vulkan:` 后的设备名和两行哈希。相同输入、半径和构建环境下，参考实现的输出应逐字节一致。Vulkan 版已内嵌两段 SPIR-V。省略 `--vulkan` 走 CPU。GPU 版保留主机投影、同步和回读。不要把本地软件 Vulkan 的计时当作 RX 590 性能。
+检查 `Vulkan:` 后的设备名和两行哈希。相同输入、半径和构建环境下，参考实现的输出应逐字节一致。Vulkan 版已内嵌三段 SPIR-V（搜索 `sad`、合成 `warp`、粗层 `merge`）。省略 `--vulkan` 走 CPU。GPU 版保留主机投影、同步和回读。不要把本地软件 Vulkan 的计时当作 RX 590 性能。
 
 ### 4. 跑 RX 590 基准
 
@@ -116,7 +116,7 @@ ctest --test-dir build-vk -V
 | 采样时刻是否正确 | 分数帧率、整数倍率、原帧和片尾保护有回归测试 | 播放器实际时间戳、跳转和丢包 |
 | 两种后端是否一致 | CPU 与软件 Vulkan 在测试片上逐字节一致 | RX 590 驱动上的相同测试 |
 | 插帧是否提高画质 | [合成样片实验](docs/validation.md)中，balanced 在四组测试上均超过旧版，30→60 合成片仍低于线性混合 | 运动边界、遮挡和真实电影片段 |
-| 1080p 能否实时播放 | 尚无 RX 590 实机数据 | 分阶段计时、帧间隔和丢帧数 |
+| 1080p 能否实时播放 | 本机 AMD 核显、层级配置 interval p50 33.5 / p95 38.9 ms（0/48 超 41.67，[validation §5.9](docs/validation.md)）；尚无 RX 590 数据 | RX 590 实机、播放器丢帧与 seek |
 
 下一步验证 RX 590 上的同步与传输开销，然后评估 D3D11 共享纹理、遮挡区域和字幕后合成。[设计说明](docs/design.md) 记录了取舍和参考资料。
 
@@ -129,7 +129,7 @@ ctest --test-dir build-vk -V
 | [flow.hpp](include/polaris/flow.hpp) 和 [flow.cpp](src/flow.cpp) | 帧率调度、帧对、切镜和旧参考路径 |
 | [search.cpp](src/search.cpp) 和 [pyramid.cpp](src/pyramid.cpp) | CPU 搜索、多尺度候选验证 |
 | [synthesis.cpp](src/synthesis.cpp)、[warp.inc](shaders/warp.inc) 和 [warp.comp](shaders/warp.comp) | 目标时刻投影、共享定点内核和 Vulkan 合成 |
-| [vulkan.cpp](src/vulkan.cpp) 和 [sad.comp](shaders/sad.comp) | 设备选择、数据传输、计算派发和块匹配 |
+| [vulkan.cpp](src/vulkan.cpp)、[sad.comp](shaders/sad.comp) 和 [merge.comp](shaders/merge.comp) | 设备选择、数据传输、计算派发、块匹配与粗层合并 |
 | [convert.cpp](apps/convert.cpp) 和 [d3d11_probe.c](apps/d3d11_probe.c) | 离线转换与 Windows 能力查询 |
 | [core.cpp](tests/core.cpp) 和 [cli.py](tests/cli.py) | 算法、后端一致性和命令行测试 |
 | [CMakeLists.txt](CMakeLists.txt) 和 [build.yml](.github/workflows/build.yml) | 构建选项与自动测试配置 |

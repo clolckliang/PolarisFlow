@@ -46,7 +46,7 @@ CPU 构建：`core`、`benchmark-smoke`、`cli`、`metrics` 4/4 通过。
 
 `metrics` 需要 numpy，缺失时打印 `skip` 并以成功退出；它只校验指标函数本身，不读样片。
 
-两段 SPIR-V 均通过 `spirv-val`。`pf-ax-check PolarisFlow.ax --backend` 在已安装 x64 MPC-VR 后端、未注册本适配器的机器上报告 `Existing MPC-VR backend (no PTS probe)` 并通过。
+`sad` 与 `warp` 两段 SPIR-V 已通过 `spirv-val`；新增的 `merge.spv` 尚未单独跑 `spirv-val`，目前只由构建和 `POLARISFLOW_EXP_HIER=1` 下的手工 CPU/Vulkan parity 覆盖。`pf-ax-check PolarisFlow.ax --backend` 在已安装 x64 MPC-VR 后端、未注册本适配器的机器上报告 `Existing MPC-VR backend (no PTS probe)` 并通过。
 
 CPU 与 Vulkan 输出逐字节一致，包括 1080p 的两个主模式、`24000/1001 → 60000/1001` 和 2×2 极小帧。1080p 输入及输出哈希与 [画质验证](validation.md) 第 3 节记录相同，说明 Windows/MSVC 与记录用的 Linux/GCC 构建结果一致。
 
