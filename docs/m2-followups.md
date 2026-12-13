@@ -111,4 +111,5 @@
 - **分层浮层**：`renderer/frc/overlay.hpp` 的 `OsdOverlay`（分层、点击穿透、不抢焦点、跟随 owner），预览 `--overlay` 播放正常；`--overlay-selftest` 全部检查 PASS。
 - **渲染器接入**：`POLARISFLOW_OSD=1` 启动专用 OSD 线程；owner/偏移来自内层 `IVideoWindow`/`IBasicVideo`，500 ms 节流更新，F2（`POLARISFLOW_OSD_HOTKEY` 可改）切换，`Stop` 隐藏、析构 join。`filter_renderer` 已验证窗口样式、不抢焦点与销毁；9/9。
 - **PotPlayer 实测**：浮层窗口存在且 `exstyle` 正确、主窗口仍是播放器；`POLARISFLOW_OSD_HOTKEY=120`（F9）可见性 True→False→True；关闭播放器后窗口销毁。全屏/DPI/字幕与截图仍待测。
+- **几何跟随**：窗口播放 `dest=0,56` → `place=5,1036`；缩放到 900×620 后 `dest=0,13` → `place=155,258`；`Alt+Enter` 全屏 `dest=0,80 2560x1440` 浮层可见，退出恢复。同进程 `请求==实际`，DPI 一致；截图/字幕样式仍未做。
 - **未完成**：挂到 PotPlayer 视频窗口（owner 生命周期/全屏/DPI）、字幕避让、跨屏与不可用回退；当前桌面会话下屏幕抓取挂起，截图验收待可交互桌面。

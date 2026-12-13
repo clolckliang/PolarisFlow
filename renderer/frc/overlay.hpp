@@ -119,6 +119,14 @@ class OsdOverlay {
         ClientToScreen(owner_, &origin);
         SetWindowPos(hwnd_, HWND_TOPMOST, origin.x, origin.y, width_, height_,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        RECT actual{};
+        if (GetWindowRect(hwnd_, &actual)) {
+            if (actual.left != placed_.x || actual.top != placed_.y) {
+                osdTrace(L"osd: place req=%d,%d actual=%d,%d size=%dx%d", origin.x, origin.y,
+                         actual.left, actual.top, width_, height_);
+                placed_ = {actual.left, actual.top};
+            }
+        }
     }
 
   private:
@@ -205,6 +213,7 @@ class OsdOverlay {
     HWND owner_ = nullptr;
     int margin_ = 12;
     POINT offset_{12, 12};
+    POINT placed_{-1, -1};
     int width_ = 10;
     int height_ = 10;
     wchar_t lines_[4][176]{};

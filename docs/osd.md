@@ -59,4 +59,10 @@ OSD-01 只提供数据；不改变渲染、不引入图形依赖。
 - **渲染器接入（已实现）**：`POLARISFLOW_OSD=1` 时 `Filter::configure` 启动 `OsdThread`（专用线程创建/销毁窗口、处理热键）。owner 取内层 `IVideoWindow::get_Owner`，左上角偏移取 `IBasicVideo::GetDestinationPosition`；每次交付节流 500 ms 推送快照，`Stop` 隐藏、析构 `join` 线程。默认热键 **F2**，可用 `POLARISFLOW_OSD_HOTKEY=<虚拟键码>` 覆盖（如 `113` 为 F2）。
 - **测试**：`filter_renderer` 设置 `POLARISFLOW_OSD=1`，验证浮层窗口存在、`WS_EX_LAYERED/TRANSPARENT/NOACTIVATE`、不抢焦点，并在 `Stop` + `Release` 后确认窗口销毁；全套 9/9。
 - **PotPlayer 实播验证（2026-12-13）**：部署最新 `.ax` 后带 `POLARISFLOW_OSD=1` 播放，`EnumWindows` 找到 `PolarisFlowOsdOverlay`，`exstyle=0x80800A8`（LAYERED/TRANSPARENT/NOACTIVATE/TOPMOST/TOOLWINDOW）；设置 owner 后进程主窗口仍是 PotPlayer。`POLARISFLOW_OSD_HOTKEY=120`（F9）实测可见性 True→False→True，关闭播放器后窗口计数为 0。
-- **未完成**：真实 PotPlayer 下的全屏模式、DPI 缩放、字幕避让与不可用回退；当前环境屏幕抓取仍挂起，截图验收留待可交互桌面。
+- **缩放/全屏跟随（已实播）**：`updateOsd` 每次从 `IVideoWindow::get_Owner` 与 `IBasicVideo::GetDestinationPosition` 重取 owner/视频矩形；owner 不可见、最小化或目标矩形为 0 时隐藏。
+  - 窗口播放：`dest=0,56 600x338` → 内部 `place req=5,1036 actual=5,1036`（owner 客户区原点 5,980）；
+  - 程序化缩放到 900×620：`dest=0,13 1340x754` → `place req=155,258 actual=155,258`；
+  - `Alt+Enter` 全屏：`dest=0,80 2560x1440`，浮层可见；退出全屏恢复窗口坐标。
+  - 同进程内 `请求坐标 == GetWindowRect`，说明放置没有发生 DPI 缩放漂移；外部 PowerShell 查询会受 DPI 虚拟化影响，不能用于像素级验证。
+- **字幕避让**：默认左上角，与常见底部居中字幕不重叠；显式字幕区域避让尚未实现。
+- **未完成**：浮层截图/视觉验收（当前会话抓屏挂起）、字幕样式/位置可配置、跨显示器切换。

@@ -820,6 +820,9 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
     std::unique_ptr<pfvr::OsdThread> osd_;
     bool osdEnabled_ = false;
     std::atomic<std::int64_t> osdLastMs_{0};
+    HWND osdOwner_ = nullptr;
+    RECT osdDest_{};
+    bool osdShown_ = false;
 #endif
     Rate source_{24, 1}, target_{60, 1};
     int radius_ = 6;
@@ -1982,15 +1985,34 @@ void Filter::updateOsd() {
     osdLastMs_ = milliseconds;
 
     OAHWND ownerHandle = 0;
-    if (!innerWindow_ || FAILED(innerWindow_->get_Owner(&ownerHandle)) || !ownerHandle)
-        return;
-    POINT offset{0, 0};
+    const HWND owner =
+        (innerWindow_ && SUCCEEDED(innerWindow_->get_Owner(&ownerHandle)))
+            ? reinterpret_cast<HWND>(ownerHandle)
+            : nullptr;
     long left = 0, top = 0, width = 0, height = 0;
-    if (innerBasic_ &&
-        SUCCEEDED(innerBasic_->GetDestinationPosition(&left, &top, &width, &height))) {
-        offset.x = left;
-        offset.y = top;
+    const bool haveDestination =
+        innerBasic_ &&
+        SUCCEEDED(innerBasic_->GetDestinationPosition(&left, &top, &width, &height)) &&
+        width > 0 && height > 0;
+    const bool usable = owner && IsWindow(owner) && IsWindowVisible(owner) &&
+                        !IsIconic(owner) && haveDestination;
+    if (!usable) {
+        if (osdShown_) {
+            osd_->setVisible(false);
+            osdShown_ = false;
+            pfvr::osdTrace(L"osd: hidden (owner=%p visible=%d iconic=%d dest=%ldx%ld)", owner,
+                           owner ? IsWindowVisible(owner) : 0, owner ? IsIconic(owner) : 0, width,
+                           height);
+        }
+        return;
     }
+    if (!osdShown_ || owner != osdOwner_ || left != osdDest_.left || top != osdDest_.top ||
+        width != osdDest_.right || height != osdDest_.bottom) {
+        pfvr::osdTrace(L"osd: owner=%p dest=%ld,%ld %ldx%ld", owner, left, top, width, height);
+        osdOwner_ = owner;
+        osdDest_ = {left, top, width, height};
+    }
+    osdShown_ = true;
     pfvr::FrcSnapshotV1 snapshot{};
     snapshot.size = 0;
     Read(&snapshot);
@@ -1998,7 +2020,7 @@ void Filter::updateOsd() {
     counters(data);
     pfvr::OsdText text{};
     pfvr::formatOsd(snapshot, data, pfvr::osdDisplayHz(), text);
-    osd_->update(reinterpret_cast<HWND>(ownerHandle), offset, text.lines, true);
+    osd_->update(owner, POINT{left, top}, text.lines, true);
 }
 
 void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
