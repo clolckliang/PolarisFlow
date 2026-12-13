@@ -512,7 +512,7 @@ class Filter final : public IBaseFilter {
             if (!cls)
                 return E_POINTER;
 #ifdef PF_RENDERER_MODE
-            *cls = pfvr::stockId;
+            *cls = pfvr::rendererId;
 #else
             *cls = pfvr::frcId;
 #endif
@@ -550,6 +550,13 @@ class Filter final : public IBaseFilter {
     void pace(REFERENCE_TIME media);
 #endif
     bool enabled() const { return enabled_; }
+    bool innerInGraph() const {
+#ifdef PF_RENDERER_MODE
+        return innerInGraph_;
+#else
+        return false;
+#endif
+    }
 
     InputPin *input() const { return input_; }
     OutputPin *output() const { return output_; }
@@ -601,6 +608,7 @@ class Filter final : public IBaseFilter {
     IPin *innerIn_ = nullptr;
     bool wiring_ = false;
     HMODULE innerModule_ = nullptr;
+    bool innerInGraph_ = false;
     REFERENCE_TIME clockBase_ = 0;
     REFERENCE_TIME mediaBase_ = 0;
     bool hasBase_ = false;
@@ -917,6 +925,13 @@ HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
         } else if (FAILED(hr)) {
             noteConnect(L"downstream SetProperties", hr);
         }
+        if (SUCCEEDED(hr)) {
+            const HRESULT notified = sink->NotifyAllocator(allocator, FALSE);
+            wchar_t line[160]{};
+            StringCchPrintfW(line, 160, L"connect: NotifyAllocator hr=0x%08lX",
+                             static_cast<unsigned long>(notified));
+            noteEvent(line);
+        }
     }
     if (FAILED(hr)) {
         if (allocator)
@@ -963,7 +978,19 @@ void OutputPin::endStream() {
 
 HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end) {
 #ifdef PF_RENDERER_MODE
-    owner()->pace(start);
+    if (!owner()->innerInGraph())
+        owner()->pace(start);
+    {
+        static std::atomic<int> sampled{0};
+        if (sampled.fetch_add(1) == 0 && bytes.size() > 1024) {
+            double sum = 0;
+            for (int i = 0; i < 1000; ++i)
+                sum += bytes.data()[std::size_t(i) * (bytes.size() / 1000)];
+            wchar_t line[128]{};
+            StringCchPrintfW(line, 128, L"renderer: first frame mean=%.1f", sum / 1000.0);
+            noteEvent(line);
+        }
+    }
 #endif
     if (!allocator_ || !sink_)
         return VFW_E_NOT_CONNECTED;
@@ -1001,6 +1028,10 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
         sample->SetTime(&start, &end);
         sample->SetSyncPoint(TRUE);
         sample->SetPreroll(FALSE);
+        sample->SetDiscontinuity(FALSE);
+#ifdef PF_RENDERER_MODE
+        sample->SetMediaType(const_cast<AM_MEDIA_TYPE *>(owner()->accepted()));
+#endif
         hr = sink_->Receive(sample);
         if (FAILED(hr) && !deliveryLogged_) {
             noteConnect(L"downstream Receive", hr);
@@ -1270,6 +1301,13 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         return E_POINTER;
     *out = nullptr;
 #ifdef PF_RENDERER_MODE
+    {
+        wchar_t line[128]{};
+        StringCchPrintfW(line, 128, L"qi: iid=%08lX", static_cast<unsigned long>(iid.Data1));
+        noteEvent(line);
+    }
+#endif
+#ifdef PF_RENDERER_MODE
     // The player talks to MPC-VR directly for the video window, aspect ratio and
     // event handling; our filter only owns the input pin and the frame pump.
     if (iid == IID_IVideoWindow || iid == IID_IBasicVideo || iid == IID_IBasicVideo2 ||
@@ -1278,6 +1316,11 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
             const HRESULT delegated = inner_->QueryInterface(iid, out);
             if (SUCCEEDED(delegated))
                 return delegated;
+            wchar_t line[128]{};
+            StringCchPrintfW(line, 128, L"qi: inner refused iid=%08lX hr=0x%08lX",
+                             static_cast<unsigned long>(iid.Data1),
+                             static_cast<unsigned long>(delegated));
+            noteEvent(line);
         }
         return E_NOINTERFACE;
     }
@@ -1409,17 +1452,17 @@ HRESULT Filter::ensureInner() {
     }
     innerModule_ = module;
     noteEvent(L"renderer: MPC Video Renderer created");
-    // MPC-VR may be created after the player handed us the graph clock; without
-    // it the renderer presents every sample immediately (fast playback).
-    if (clock_) {
-        IMediaFilter *media = nullptr;
-        if (SUCCEEDED(inner_->QueryInterface(IID_IMediaFilter,
-                                             reinterpret_cast<void **>(&media))) &&
-            media) {
-            media->SetSyncSource(clock_);
-            media->Release();
+    if (std::getenv("POLARISFLOW_FRC_INNER_GRAPH") && graph_) {
+        if (SUCCEEDED(graph_->AddFilter(inner_, L"PolarisFlow MPCVR"))) {
+            innerInGraph_ = true;
+            noteEvent(L"renderer: MPCVR joined the graph");
         }
     }
+    // Keep MPC-VR outside the player's graph: presentation works without graph
+    // membership, and handing it the graph clock stopped it from showing
+    // frames at all. Our own pacing keeps the stream in real time.
+    if (graph_)
+        inner_->JoinFilterGraph(graph_, L"PolarisFlow MPCVR");
     if (state_ != State_Stopped)
         forwardState(state_);
     return S_OK;
@@ -1451,17 +1494,24 @@ HRESULT Filter::findInnerInput() {
 }
 
 void Filter::forwardState(FILTER_STATE state) {
+    if (innerInGraph_)
+        return;
     if (FAILED(ensureInner()))
         return;
     IMediaFilter *media = nullptr;
     if (FAILED(inner_->QueryInterface(IID_IMediaFilter, reinterpret_cast<void **>(&media))) ||
         !media)
         return;
+    HRESULT forwarded = E_FAIL;
     switch (state) {
-    case State_Stopped: media->Stop(); break;
-    case State_Paused: media->Pause(); break;
-    case State_Running: media->Run(0); break;
+    case State_Stopped: forwarded = media->Stop(); break;
+    case State_Paused: forwarded = media->Pause(); break;
+    case State_Running: forwarded = media->Run(0); break;
     }
+    wchar_t line[128]{};
+    StringCchPrintfW(line, 128, L"renderer: inner state=%d hr=0x%08lX",
+                     static_cast<int>(state), static_cast<unsigned long>(forwarded));
+    noteEvent(line);
     media->Release();
 }
 
@@ -1469,7 +1519,7 @@ void Filter::forwardState(FILTER_STATE state) {
 // nothing else blocks the decoder; without this wait the whole chain runs at
 // full speed and the video looks fast-forwarded.
 void Filter::pace(REFERENCE_TIME media) {
-    if (!clock_ || !pacing_.load())
+    if (innerInGraph_ || !clock_ || !pacing_.load())
         return;
     if (!hasBase_) {
         clock_->GetTime(&clockBase_);
@@ -1773,15 +1823,21 @@ HRESULT Filter::SetSyncSource(IReferenceClock *clock) {
         clock_->Release();
     clock_ = clock;
 #ifdef PF_RENDERER_MODE
-    if (SUCCEEDED(ensureInner())) {
+    if (std::getenv("POLARISFLOW_FRC_INNER_CLOCK") && SUCCEEDED(ensureInner())) {
         IMediaFilter *media = nullptr;
         if (SUCCEEDED(inner_->QueryInterface(IID_IMediaFilter,
                                              reinterpret_cast<void **>(&media))) &&
             media) {
-            media->SetSyncSource(clock);
+            const HRESULT forwarded = media->SetSyncSource(clock);
+            wchar_t line[128]{};
+            StringCchPrintfW(line, 128, L"renderer: inner clock hr=0x%08lX",
+                             static_cast<unsigned long>(forwarded));
+            noteEvent(line);
             media->Release();
         }
     }
+#endif
+#ifdef PF_RENDERER_MODE
 #endif
     return S_OK;
 }
@@ -1898,6 +1954,8 @@ HRESULT Filter::JoinFilterGraph(IFilterGraph *graph, LPCWSTR) {
     if (graph_)
         graph_->Release();
     graph_ = graph;
+    if (inner_)
+        inner_->JoinFilterGraph(graph, L"PolarisFlow MPCVR");
     return S_OK;
 }
 } // namespace

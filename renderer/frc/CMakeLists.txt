@@ -30,6 +30,15 @@ target_compile_features(pf-frc-renderer PRIVATE cxx_std_20)
 target_link_libraries(pf-frc-renderer PRIVATE polaris ole32 oleaut32 uuid strmiids user32)
 target_link_options(pf-frc-renderer PRIVATE /IGNORE:4104)
 
+# Standalone preview: real window + LAV + the renderer build, no player needed.
+add_executable(pf-preview ${CMAKE_SOURCE_DIR}/tools/preview.cpp)
+target_include_directories(pf-preview PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/renderer)
+target_compile_definitions(pf-preview PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_features(pf-preview PRIVATE cxx_std_20)
+target_link_libraries(pf-preview PRIVATE polaris ole32 oleaut32 uuid strmiids user32 gdi32)
+
 if(BUILD_TESTING)
   add_executable(pf-frc-check ${CMAKE_SOURCE_DIR}/tests/filter_graph.cpp)
   target_link_libraries(pf-frc-check PRIVATE pf-frc-core)
