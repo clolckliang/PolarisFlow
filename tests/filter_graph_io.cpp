@@ -2066,6 +2066,69 @@ void controlChannel() {
     require(!pfvr::channelQuery(pid, instanceId, pfvr::channelGetActive, closed),
             "channel closes with the stopped instance");
 }
+
+// CP-03: a channel session can preview/apply, and closing it cancels any
+// preview it did not commit.
+void controlChannelWrites() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness harness;
+    pfvr::IFrcControl *control = nullptr;
+    check(harness.filter->QueryInterface(pfvr::frcControlId,
+                                         reinterpret_cast<void **>(&control)),
+          "write channel control");
+    const std::uint32_t pid = GetCurrentProcessId();
+    pfvr::FrcActiveV1 initial{};
+    initial.size = 0;
+    check(control->GetActive(&initial), "write channel active");
+    const std::uint64_t instanceId = initial.config.instanceId;
+
+    pfvr::ChannelSession session;
+    require(session.open(pid, instanceId), "write channel opens");
+    pfvr::ChannelResponse query{};
+    require(session.query(pfvr::channelGetActive, query), "write channel query");
+    pfvr::FrcConfigV1 config = query.active.config;
+    config.size = sizeof(config);
+    config.expectedRevision = query.active.revision;
+    config.radius = config.radius == 8 ? 7 : config.radius + 1;
+    pfvr::FrcValidationV1 validation{};
+    std::uint32_t preview = 0;
+    require(session.beginPreview(config, validation, preview) && preview != 0,
+            "channel opens a preview");
+    session.close(); // drop the connection without applying
+    Sleep(120);
+
+    pfvr::ChannelSession next;
+    require(next.open(pid, instanceId), "write channel reopens");
+    pfvr::FrcApplyV1 stale{};
+    require(!next.apply(preview, stale), "disconnect cancels the uncommitted preview");
+
+    const std::uint32_t targetRadius = config.radius;
+    pfvr::FrcValidationV1 secondValidation{};
+    std::uint32_t secondPreview = 0;
+    require(next.beginPreview(config, secondValidation, secondPreview) && secondPreview != 0,
+            "second preview opens");
+    pfvr::FrcApplyV1 applied{};
+    require(next.apply(secondPreview, applied), "channel apply succeeds");
+    pfvr::FrcActiveV1 updated{};
+    updated.size = 0;
+    check(control->GetActive(&updated), "write channel updated");
+    require(updated.revision == applied.revision && updated.config.radius == targetRadius,
+            "channel apply updates the active config");
+
+    pfvr::FrcConfigV1 invalid = query.active.config;
+    invalid.size = sizeof(invalid);
+    invalid.expectedRevision = updated.revision;
+    invalid.radius = 99;
+    pfvr::FrcValidationV1 invalidValidation{};
+    std::uint32_t invalidPreview = 0;
+    require(!next.beginPreview(invalid, invalidValidation, invalidPreview) &&
+                invalidValidation.ok == 0,
+            "invalid config is rejected over the channel");
+    next.close();
+    control->Release();
+    check(harness.filter->Stop(), "stop write channel filter");
+}
 } // namespace
 
 int main() {
@@ -2102,6 +2165,7 @@ int main() {
     pageWindow();
     instanceRegistry();
     controlChannel();
+    controlChannelWrites();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

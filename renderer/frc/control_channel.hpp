@@ -3,26 +3,38 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace pfvr {
-// CP-03 read-only channel. One named pipe per running instance:
+// CP-03 local channel. One named pipe per running instance:
 //   \\.\pipe\PolarisFlow-<pid>-<instanceId>
-// Requests are fixed-size; the server answers by calling the filter's
-// GetActive/GetHealth/GetOsdState. Nothing here can change playback state.
+// Read commands query GetActive/GetHealth/GetOsdState. Write commands expose
+// the same transaction as IFrcControl (BeginPreview/Apply/Cancel); previews
+// created on a connection are cancelled when that connection closes.
 constexpr std::uint32_t channelMagic = 0x50464350; // PFCP
-constexpr std::uint32_t channelVersion = 1;
+constexpr std::uint32_t channelVersion = 2;
 enum ChannelCommand : std::uint32_t {
     channelGetActive = 1,
     channelGetHealth = 2,
     channelGetOsd = 3,
+    channelBeginPreview = 4,
+    channelApply = 5,
+    channelCancel = 6,
 };
 struct ChannelRequest {
     std::uint32_t magic = channelMagic;
     std::uint32_t version = channelVersion;
     std::uint32_t command = 0;
+    std::uint32_t previewId = 0;
+    std::uint32_t expectedRevision = 0;
+    std::uint32_t enabled = 0;
+    std::uint32_t mode = 0;
+    std::uint32_t radius = 0;
+    std::uint32_t gpu = 0;
     std::uint32_t reserved = 0;
 };
 struct ChannelResponse {
@@ -30,9 +42,12 @@ struct ChannelResponse {
     std::uint32_t version = channelVersion;
     std::uint32_t command = 0;
     std::uint32_t status = 1; // 0 = ok
+    std::uint32_t previewId = 0;
     FrcActiveV1 active{};
     FrcHealthV1 health{};
     FrcOsdStateV1 osd{};
+    FrcValidationV1 validation{};
+    FrcApplyV1 apply{};
 };
 
 inline std::wstring channelName(std::uint32_t pid, std::uint64_t instanceId) {
@@ -42,50 +57,120 @@ inline std::wstring channelName(std::uint32_t pid, std::uint64_t instanceId) {
     return buffer;
 }
 
+class ChannelSession {
+  public:
+    ~ChannelSession() { close(); }
+
+    bool open(std::uint32_t pid, std::uint64_t instanceId) {
+        close();
+        const std::wstring name = channelName(pid, instanceId);
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            pipe_ = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                OPEN_EXISTING, 0, nullptr);
+            if (pipe_ != INVALID_HANDLE_VALUE)
+                break;
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY)
+                return false;
+            Sleep(10);
+        }
+        if (pipe_ == INVALID_HANDLE_VALUE)
+            return false;
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        SetNamedPipeHandleState(pipe_, &mode, nullptr, nullptr);
+        return true;
+    }
+
+    void close() {
+        if (pipe_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe_);
+            pipe_ = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    bool call(const ChannelRequest &request, ChannelResponse &response) {
+        if (pipe_ == INVALID_HANDLE_VALUE)
+            return false;
+        DWORD written = 0;
+        if (!WriteFile(pipe_, &request, sizeof(request), &written, nullptr) ||
+            written != sizeof(request))
+            return false;
+        ChannelResponse result{};
+        DWORD read = 0;
+        if (!ReadFile(pipe_, &result, sizeof(result), &read, nullptr) || read != sizeof(result) ||
+            result.magic != channelMagic || result.version != channelVersion ||
+            result.command != request.command)
+            return false;
+        response = result;
+        return true;
+    }
+
+    bool query(std::uint32_t command, ChannelResponse &response) {
+        ChannelRequest request{};
+        request.command = command;
+        return call(request, response);
+    }
+
+    bool beginPreview(const FrcConfigV1 &config, FrcValidationV1 &validation,
+                      std::uint32_t &previewId) {
+        ChannelRequest request{};
+        request.command = channelBeginPreview;
+        request.expectedRevision = config.expectedRevision;
+        request.enabled = config.enabled;
+        request.mode = config.mode;
+        request.radius = config.radius;
+        request.gpu = config.gpu;
+        ChannelResponse response{};
+        if (!call(request, response))
+            return false;
+        validation = response.validation;
+        previewId = response.previewId;
+        return response.status == 0;
+    }
+
+    bool apply(std::uint32_t previewId, FrcApplyV1 &apply) {
+        ChannelRequest request{};
+        request.command = channelApply;
+        request.previewId = previewId;
+        ChannelResponse response{};
+        if (!call(request, response))
+            return false;
+        apply = response.apply;
+        return response.status == 0;
+    }
+
+    bool cancel(std::uint32_t previewId) {
+        ChannelRequest request{};
+        request.command = channelCancel;
+        request.previewId = previewId;
+        ChannelResponse response{};
+        return call(request, response) && response.status == 0;
+    }
+
+  private:
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+};
+
 inline bool channelQuery(std::uint32_t pid, std::uint64_t instanceId, std::uint32_t command,
                          ChannelResponse &response) {
-    const std::wstring name = channelName(pid, instanceId);
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 50; ++attempt) {
-        pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
-                           nullptr);
-        if (pipe != INVALID_HANDLE_VALUE)
-            break;
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY)
-            return false;
-        Sleep(10);
-    }
-    if (pipe == INVALID_HANDLE_VALUE)
+    ChannelSession session;
+    if (!session.open(pid, instanceId))
         return false;
-    DWORD mode = PIPE_READMODE_MESSAGE;
-    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
-    ChannelRequest request{};
-    request.command = command;
-    DWORD written = 0;
-    const BOOL wrote = WriteFile(pipe, &request, sizeof(request), &written, nullptr);
-    ChannelResponse result{};
-    DWORD read = 0;
-    const BOOL got = wrote && written == sizeof(request)
-                         ? ReadFile(pipe, &result, sizeof(result), &read, nullptr)
-                         : FALSE;
-    CloseHandle(pipe);
-    if (!got || read != sizeof(result) || result.magic != channelMagic ||
-        result.version != channelVersion || result.command != command)
-        return false;
-    response = result;
-    return true;
+    return session.query(command, response);
 }
 
 class ChannelServer {
   public:
     ~ChannelServer() { stop(); }
 
-    bool start(std::uint32_t pid, std::uint64_t instanceId,
-               std::function<void(std::uint32_t, ChannelResponse &)> handler) {
+    using Handler = std::function<void(const ChannelRequest &, ChannelResponse &)>;
+
+    bool start(std::uint32_t pid, std::uint64_t instanceId, Handler handler,
+               std::function<void(std::uint32_t)> cancel) {
         stop();
         name_ = channelName(pid, instanceId);
         handler_ = std::move(handler);
+        cancel_ = std::move(cancel);
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stopEvent_)
             return false;
@@ -102,7 +187,7 @@ class ChannelServer {
         if (!thread_)
             return;
         SetEvent(stopEvent_);
-        // Connect a throwaway client so a blocked ConnectNamedPipe returns.
+        CancelSynchronousIo(thread_);
         for (int attempt = 0; attempt < 50; ++attempt) {
             HANDLE probe = CreateFileW(name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                        OPEN_EXISTING, 0, nullptr);
@@ -135,10 +220,9 @@ class ChannelServer {
                 sizeof(ChannelRequest), 0, nullptr);
             if (pipe == INVALID_HANDLE_VALUE)
                 return;
-            const BOOL connected =
-                ConnectNamedPipe(pipe, nullptr)
-                    ? TRUE
-                    : GetLastError() == ERROR_PIPE_CONNECTED;
+            const BOOL connected = ConnectNamedPipe(pipe, nullptr)
+                                       ? TRUE
+                                       : GetLastError() == ERROR_PIPE_CONNECTED;
             if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
                 DisconnectNamedPipe(pipe);
                 CloseHandle(pipe);
@@ -148,31 +232,63 @@ class ChannelServer {
                 CloseHandle(pipe);
                 continue;
             }
-            ChannelRequest request{};
-            DWORD read = 0;
-            ChannelResponse response{};
-            if (ReadFile(pipe, &request, sizeof(request), &read, nullptr) &&
-                read == sizeof(request) && request.magic == channelMagic &&
-                request.version == channelVersion) {
-                response.command = request.command;
-                response.status = 0;
-                if (handler_)
-                    handler_(request.command, response);
-            } else {
+            std::vector<std::uint32_t> previews;
+            for (;;) {
+                ChannelRequest request{};
+                DWORD read = 0;
+                if (!ReadFile(pipe, &request, sizeof(request), &read, nullptr) ||
+                    read != sizeof(request))
+                    break;
+                ChannelResponse response{};
                 response.command = request.command;
                 response.status = 1;
+                if (request.magic == channelMagic && request.version == channelVersion) {
+                    response.status = 0;
+                    try {
+                        if (handler_)
+                            handler_(request, response);
+                    } catch (...) {
+                        response.status = 1;
+                    }
+                    if (request.command == channelBeginPreview && response.status == 0 &&
+                        response.previewId)
+                        previews.push_back(response.previewId);
+                    else if ((request.command == channelApply ||
+                              request.command == channelCancel) &&
+                             response.status == 0) {
+                        for (auto it = previews.begin(); it != previews.end(); ++it) {
+                            if (*it == request.previewId) {
+                                previews.erase(it);
+                                break;
+                            }
+                        }
+                    }
+                }
+                DWORD written = 0;
+                WriteFile(pipe, &response, sizeof(response), &written, nullptr);
+                FlushFileBuffers(pipe);
+                if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0)
+                    break;
             }
-            DWORD written = 0;
-            WriteFile(pipe, &response, sizeof(response), &written, nullptr);
-            FlushFileBuffers(pipe);
+            // A disconnected client must not leave uncommitted previews behind.
+            for (std::uint32_t preview : previews) {
+                try {
+                    if (cancel_)
+                        cancel_(preview);
+                } catch (...) {
+                }
+            }
             DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
+            if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0)
+                return;
         }
     }
 
     HANDLE thread_ = nullptr;
     HANDLE stopEvent_ = nullptr;
     std::wstring name_;
-    std::function<void(std::uint32_t, ChannelResponse &)> handler_;
+    Handler handler_;
+    std::function<void(std::uint32_t)> cancel_;
 };
 } // namespace pfvr

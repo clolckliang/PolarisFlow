@@ -38,6 +38,7 @@
 pf-panel --list                 # PID / instanceId / revision / 存活
 pf-panel --prune                # 清理已退出实例的握手文件
 pf-panel --query <pid> <id>     # 通过命名管道读取 active/health/osd
+pf-panel --set <pid> <id> radius=7[,enabled=1]   # 预览并热应用
 pf-panel --export <preset>      # 把当前保存配置导出为预设
 pf-panel --import <preset>      # 校验并原子写入保存配置
 pf-panel --selftest             # 自检（CTest: panel-selftest）
@@ -67,3 +68,8 @@ CTest 现有 10 项（新增 `panel-selftest`）。
 - 只读：服务端只调用三个查询方法，没有写入/Apply 命令；
 - 生命周期：实例构造/Run 启动，Stop/析构关闭；`channelQuery` 对 `FILE_NOT_FOUND/PIPE_BUSY` 短暂重试；
 - `controlChannel` 测试：active revision 匹配、health/osd 可读、未知命令被拒、Stop 后查询失败。
+- **写事务（v2）**：同一连接内可连续发送 `BeginPreview/Apply/Cancel`；
+  - `BeginPreview` 携带 `expectedRevision` 与 enabled/mode/radius/gpu，复用 `IFrcControl` 校验；
+  - 连接断开时服务端自动 `Cancel` 该连接所有未提交 preview；
+  - `--set` 打开会话 → 读 active → 构造草稿 → BeginPreview → Apply，打印新 revision；
+- `controlChannelWrites`：打开预览后直接断开 → 旧 preview Apply 失败（已撤销）；重新预览并 Apply 成功、active revision/radius 更新；非法 radius 在通道侧被拒。

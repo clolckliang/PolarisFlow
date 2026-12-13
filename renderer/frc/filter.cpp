@@ -2703,20 +2703,46 @@ void Filter::startChannel() {
         return;
     channel_.start(
         GetCurrentProcessId(), instanceId_,
-        [this](std::uint32_t command, pfvr::ChannelResponse &response) {
-            if (command == pfvr::channelGetActive) {
+        [this](const pfvr::ChannelRequest &request, pfvr::ChannelResponse &response) {
+            if (request.command == pfvr::channelGetActive) {
                 response.active.size = sizeof(response.active);
                 GetActive(&response.active);
-            } else if (command == pfvr::channelGetHealth) {
+            } else if (request.command == pfvr::channelGetHealth) {
                 response.health.size = sizeof(response.health);
                 GetHealth(&response.health);
-            } else if (command == pfvr::channelGetOsd) {
+            } else if (request.command == pfvr::channelGetOsd) {
                 response.osd.size = sizeof(response.osd);
                 GetOsdState(&response.osd);
+            } else if (request.command == pfvr::channelBeginPreview) {
+                pfvr::FrcConfigV1 config{};
+                config.size = sizeof(config);
+                config.instanceId = instanceId_;
+                config.expectedRevision = request.expectedRevision;
+                config.enabled = request.enabled;
+                config.mode = request.mode;
+                config.radius = request.radius;
+                config.gpu = request.gpu;
+                pfvr::FrcValidationV1 validation{};
+                validation.size = sizeof(validation);
+                std::uint32_t preview = 0;
+                const HRESULT hr = BeginPreview(&config, &validation, &preview);
+                response.validation = validation;
+                response.previewId = preview;
+                response.status = SUCCEEDED(hr) && validation.ok ? 0 : 1;
+            } else if (request.command == pfvr::channelApply) {
+                pfvr::FrcApplyV1 apply{};
+                apply.size = sizeof(apply);
+                const HRESULT hr = Apply(request.previewId, &apply);
+                response.apply = apply;
+                response.status = SUCCEEDED(hr) && apply.ok ? 0 : 1;
+            } else if (request.command == pfvr::channelCancel) {
+                Cancel(request.previewId);
+                response.status = 0;
             } else {
                 response.status = 1;
             }
-        });
+        },
+        [this](std::uint32_t preview) { Cancel(preview); });
 }
 
 void Filter::publishInstance() {

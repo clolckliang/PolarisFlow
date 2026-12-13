@@ -145,6 +145,59 @@ int wmain(int argc, wchar_t **argv) {
                      osd.osd.hotkey);
         return 0;
     }
+    if (command == L"--set") {
+        if (argc < 5) {
+            std::puts("usage: pf-panel --set <pid> <instanceIdHex> radius=7[,enabled=1]");
+            return 2;
+        }
+        const std::uint32_t pid = static_cast<std::uint32_t>(_wtoi(argv[2]));
+        const std::uint64_t instanceId = _wcstoui64(argv[3], nullptr, 16);
+        pfvr::ChannelSession session;
+        if (!session.open(pid, instanceId)) {
+            std::puts("channel unavailable");
+            return 1;
+        }
+        pfvr::ChannelResponse active{};
+        if (!session.query(pfvr::channelGetActive, active)) {
+            std::puts("cannot read the active config");
+            return 1;
+        }
+        pfvr::FrcConfigV1 config = active.active.config;
+        config.size = sizeof(config);
+        config.expectedRevision = active.active.revision;
+        wchar_t pairs[128]{};
+        wcsncpy_s(pairs, argv[4], _TRUNCATE);
+        wchar_t *context = nullptr;
+        for (wchar_t *pair = wcstok_s(pairs, L",", &context); pair;
+             pair = wcstok_s(nullptr, L",", &context)) {
+            wchar_t *equals = wcschr(pair, L'=');
+            if (!equals)
+                continue;
+            *equals = 0;
+            const int value = _wtoi(equals + 1);
+            if (wcscmp(pair, L"radius") == 0)
+                config.radius = static_cast<std::uint32_t>(value);
+            else if (wcscmp(pair, L"enabled") == 0)
+                config.enabled = value ? 1 : 0;
+            else if (wcscmp(pair, L"gpu") == 0)
+                config.gpu = value ? 1 : 0;
+            else if (wcscmp(pair, L"mode") == 0)
+                config.mode = static_cast<std::uint32_t>(value);
+        }
+        pfvr::FrcValidationV1 validation{};
+        std::uint32_t preview = 0;
+        if (!session.beginPreview(config, validation, preview)) {
+            std::wprintf(L"rejected: %ls\n", validation.reason);
+            return 1;
+        }
+        pfvr::FrcApplyV1 applied{};
+        if (!session.apply(preview, applied)) {
+            std::wprintf(L"apply failed: %ls\n", applied.reason);
+            return 1;
+        }
+        std::wprintf(L"applied revision=%u\n", applied.revision);
+        return 0;
+    }
     if (command == L"--export") {
         if (argument.empty()) {
             std::puts("usage: pf-panel --export <preset-path>");
@@ -175,6 +228,7 @@ int wmain(int argc, wchar_t **argv) {
         return 0;
     }
     std::puts("usage: pf-panel [--list|--prune|--selftest|--query <pid> <id>|"
+              "--set <pid> <id> radius=7|"
               "--export <path>|--import <path>]");
     return 2;
 }
