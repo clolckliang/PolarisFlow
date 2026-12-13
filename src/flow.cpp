@@ -218,7 +218,7 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
         for (int by = 0; by < rows; ++by)
             for (int bx = 0; bx < columns; ++bx) {
                 const std::size_t index = std::size_t(by) * columns + bx;
-                const Motion &forward = fields_.forward[index], &reverse = fields_.reverse[index];
+                const Motion &forward = fields_.forward[index];
                 const int x = bx * 8, y = by * 8;
                 const int w = std::min(8, s.width - x), h = std::min(8, s.height - y);
                 const int dx = forward.x / grid_.pel, dy = forward.y / grid_.pel;
@@ -241,10 +241,7 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
                         if (u + 1 < w)
                             gradient += std::abs(a_[(y + v) * s.width + x + u + 1] - av);
                     }
-                const int cycle =
-                    (std::abs(forward.x + reverse.x) + std::abs(forward.y + reverse.y)) /
-                    grid_.pel;
-                if (cycle <= 2 && normalized / (w * h) <= 6 && gradient / (w * h) >= 2)
+                if (normalized / (w * h) <= 6 && gradient / (w * h) >= 2)
                     good += 1;
             }
         const std::size_t count = fields_.forward.size();
