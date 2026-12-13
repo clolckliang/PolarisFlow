@@ -1,4 +1,5 @@
 #include "polaris/flow.hpp"
+#include "version.hpp"
 #ifdef PF_VULKAN
 #include "polaris/vulkan.hpp"
 #endif
@@ -60,10 +61,15 @@ Mode parseMode(std::string_view mode) {
 }
 } // namespace
 int main(int argc, char **argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+        printVersion("pf-convert");
+        return 0;
+    }
     if (argc < 7) {
         std::cerr
             << "Usage: pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius] "
-               "[--mode=balanced|pyramid|dense|overlap|blend|reference] [--vulkan] [--stats]\n";
+               "[--mode=balanced|pyramid|dense|overlap|blend|reference] [--vulkan] [--stats] "
+               "[--version]\n";
         return 2;
     }
     Size s{number(argv[1]), number(argv[2])};

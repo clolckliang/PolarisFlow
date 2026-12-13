@@ -6,7 +6,7 @@
 
 **播放器状态** 保留 [v0.2 MPC-VR 接入预览](docs/mpcvr.md) 的只读属性页和可选 PTS 观察器。当前适配器不向播放器插帧。需要旧接口时切换到 [archive/v0.2-preview](https://github.com/clolckliang/PolarisFlow/tree/archive/v0.2-preview)。新 CLI 以 `--vulkan` 取代旧的着色器路径，旧画质对照使用 `--mode=reference`。
 
-[算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md)
+[算法设计](docs/design.md) · [复现实验与画质结果](docs/validation.md) · [开发协作指南](agent.md) · [发布检查清单](docs/release-checklist.md)
 
 ## 一帧是怎样生成的
 
@@ -94,6 +94,7 @@ pf-convert WIDTH HEIGHT SRC_FPS DST_FPS IN.nv12 OUT.nv12 [radius] [--mode=balanc
 | --mode=blend / reference | 按时间线性混合或使用旧版整数块算法。两者均保护硬切 |
 | --vulkan | 使用 Vulkan 执行搜索和新合成内核。reference 只加速搜索。blend 不接受此参数 |
 | --stats | 输出帧对准备与每次合成的墙钟耗时分位数，含传输和等待，不含文件读写 |
+| --version | 输出工具版本与构建特性（vulkan/frc），不读取输入文件 |
 
 ## Linux 开发与回归
 

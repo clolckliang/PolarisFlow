@@ -1,6 +1,7 @@
 // Measure complete 24 -> 60 source intervals, including every intermediate phase.
 // Input generation, decoding, scaling, presentation and file I/O are excluded.
 #include "polaris/flow.hpp"
+#include "version.hpp"
 #ifdef PF_VULKAN
 #include "polaris/vulkan.hpp"
 #endif
@@ -77,6 +78,10 @@ void measure(Matcher &matcher, Size s, int intervals, Mode mode, int balancedRad
 }
 } // namespace
 int main(int argc, char **argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+        printVersion("pf-bench");
+        return 0;
+    }
     bool quick = false, vulkan = false;
     int balancedRadius = 4;
     for (int i = 1; i < argc; ++i) {
@@ -87,7 +92,8 @@ int main(int argc, char **argv) try {
         else if (std::string_view(argv[i]) == "--radius" && i + 1 < argc)
             balancedRadius = std::stoi(argv[++i]);
         else
-            throw std::invalid_argument("usage: pf-bench [--vulkan] [--quick] [--radius N]");
+            throw std::invalid_argument(
+                "usage: pf-bench [--vulkan] [--quick] [--radius N] [--version]");
     }
     std::unique_ptr<Matcher> matcher = std::make_unique<CpuMatcher>();
     if (vulkan) {

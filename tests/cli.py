@@ -4,6 +4,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+version = subprocess.run([sys.argv[1], "--version"], capture_output=True, check=True, text=True)
+assert version.stdout.startswith("pf-convert ")
+assert "vulkan:" in version.stdout
+
 
 def run(source, target, rate="24", success=True):
     result = subprocess.run(
