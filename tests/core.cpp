@@ -211,13 +211,16 @@ void hierarchyParity(Matcher &cpu, Matcher &gpu) {
     const auto a = pattern(s, 0), b = pattern(s, 12);
     setEnv("POLARISFLOW_EXP_HIER", "1");
     setEnv("POLARISFLOW_EXP_HIER_LIMIT", "16");
-    setEnv("POLARISFLOW_EXP_HIER_SCALES", "2");
-    const bool same = Pair(s, a, b, cpu, 4, Mode::Balanced).render(.5) ==
-                      Pair(s, a, b, gpu, 4, Mode::Balanced).render(.5);
+    for (const char *scales : {"2", "4"}) {
+        setEnv("POLARISFLOW_EXP_HIER_SCALES", scales);
+        const bool same = Pair(s, a, b, cpu, 4, Mode::Balanced).render(.5) ==
+                          Pair(s, a, b, gpu, 4, Mode::Balanced).render(.5);
+        check(same, scales[0] == '2' ? "one-level hierarchy parity"
+                                     : "two-level hierarchy parity");
+    }
     setEnv("POLARISFLOW_EXP_HIER", "");
     setEnv("POLARISFLOW_EXP_HIER_LIMIT", "");
     setEnv("POLARISFLOW_EXP_HIER_SCALES", "");
-    check(same, "hierarchy CPU/Vulkan parity");
 }
 } // namespace
 int main(int argc, char **argv) try {

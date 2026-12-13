@@ -31,7 +31,7 @@ Windows 使用 build-vk/Release/pf-convert.exe。仅比较 CPU 时去掉 --vulka
 
 ## 3. 回归与后端
 
-- 默认 CPU 构建通过 core、benchmark-smoke、cli。启用 PF_VULKAN、PF_GPU_TESTS 和 PF_MPCVR 后另外通过 gpu-parity、edition-timing、edition-overlay。Windows 专属 adapter-com 未在本环境运行。`sad`/`warp` 两段着色器通过 `spirv-val`；`gpu-parity` 新增了 128×64 的层级用例（测试内设置 `EXP_HIER=1`/`LIMIT=16`/`SCALES=2`），覆盖 `merge.comp`；`merge` 的 `spirv-val` 仍待补。CPU 的 ASan 和 UBSan 测试通过。运行环境不支持 LeakSanitizer，已关闭泄漏扫描。
+- 默认 CPU 构建通过 core、benchmark-smoke、cli。启用 PF_VULKAN、PF_GPU_TESTS 和 PF_MPCVR 后另外通过 gpu-parity、edition-timing、edition-overlay。Windows 专属 adapter-com 未在本环境运行。`sad`/`warp` 两段着色器通过 `spirv-val`；`gpu-parity` 新增了 128×64 的层级用例（测试内设置 `EXP_HIER=1`/`LIMIT=16`，分别跑 `SCALES=2` 与 `SCALES=4`），覆盖 `merge.comp` 的单次与连续两次 dispatch；`merge` 的 `spirv-val` 仍待补。CPU 的 ASan 和 UBSan 测试通过。运行环境不支持 LeakSanitizer，已关闭泄漏扫描。
 - 覆盖分数调度、正负半像素、12 像素平移、不可整除的边缘、极小帧、随机色度、零半径、切镜和端点保护、跨尺寸复用、旧参数报错和文件保护。
 - 软件 Vulkan 使用 Mesa lavapipe，设备名 llvmpipe (LLVM 19.1.7, 256 bits)。上述四组评估通过 CPU 与软件 Vulkan 全帧对照。另用 FFmpeg testsrc2 1920×1080 24p 的前 3 帧转换到 60p，输出 8 帧，两种主模式分别与 CPU 完全一致。
 
