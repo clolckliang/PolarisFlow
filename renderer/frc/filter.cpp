@@ -598,7 +598,9 @@ class Filter final : public IBaseFilter {
 
   private:
     REFERENCE_TIME duration() const {
-        return REFERENCE_TIME(10000000LL * target_.den / target_.num);
+        // Round instead of truncating: 60 fps needs 166667 ticks, and the
+        // truncated value left a one-tick gap at the end of every frame.
+        return REFERENCE_TIME((10000000LL * target_.den + target_.num / 2) / target_.num);
     }
 
     std::atomic<ULONG> refs_{1};
