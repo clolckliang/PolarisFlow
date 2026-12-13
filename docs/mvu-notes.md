@@ -265,3 +265,20 @@ merge 门限几乎不影响质量（粗层贡献本来就集中在高残差块�
 同时修掉一个真实 bug：`windowRadius()`/`windowReach()` 原本在合成的**每个块**里调用 `getenv_s`，1080p 下单次 project 要 140 ms；提升到每次 synthesize 读一次后降到约 3 ms。此前带合成窗的 1080p 计时可能因此偏高，后续复测窗口收益时需要重新取基线。
 
 下一步候选：cut 检测约 2.6 ms、merge 候选数（points=1）、project 缓存/并行，或只对高残差区域启用层级。
+
+### 7.10 性能收尾与可用的实验配置
+
+cut 的直方图改成 4 路展开（4 份直方图求和，语义与单份完全一致）：1080p 下 pair 从 19.6 降到 17.3 ms。`MERGE_POINTS=1` 没有带来额外收益（18.0 ms），GPU merge 不是瓶颈。
+
+最终（本机 AMD 核显、1080p、`FRC_RADIUS=4`、`EXP_HIER=1`、`LIMIT=16`、仅 1/2 层）：
+
+| 阶段 | p50 / p95 |
+| --- | ---: |
+| pair | 17.3 / 22.9 ms |
+| synthesis | 7.9 / 8.8 ms |
+| interval | 33.5 / 38.9 ms |
+| 超 41.67 ms | 0 / 48 |
+
+绝对预算 41.67 ms 全部满足；20% 余量目标（p95 ≤ 33.3 ms）仍未达到，主要剩余成本是合成每相位约 8 ms（warp 提交/fence + project），以及 pair 里的细层搜索。
+
+目前可作为可选实播配置：`POLARISFLOW_FRC_RADIUS=4` + `POLARISFLOW_EXP_HIER=1` + `LIMIT=16` + `SCALES=2`（见 [frc-quickstart](frc-quickstart.md)）。默认仍关闭，RX 590 上需重新实测后再决定是否默认。

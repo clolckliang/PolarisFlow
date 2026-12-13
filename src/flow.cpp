@@ -130,14 +130,28 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     if (same_)
         return;
     // Total variation distance of luma histograms, insensitive to spatial rearrangement.
-    std::array<int, 32> diff{};
-    for (int i = 0; i < s.pixels(); ++i) {
-        ++diff[a[i] >> 3];
-        --diff[b[i] >> 3];
+    // Four interleaved histograms keep the dependency chains short; the sums are
+    // identical to the single-histogram version.
+    std::array<int, 128> lanes{};
+    const int pixels = s.pixels();
+    int i = 0;
+    for (; i + 3 < pixels; i += 4) {
+        ++lanes[a[i] >> 3];
+        --lanes[b[i] >> 3];
+        ++lanes[32 + (a[i + 1] >> 3)];
+        --lanes[32 + (b[i + 1] >> 3)];
+        ++lanes[64 + (a[i + 2] >> 3)];
+        --lanes[64 + (b[i + 2] >> 3)];
+        ++lanes[96 + (a[i + 3] >> 3)];
+        --lanes[96 + (b[i + 3] >> 3)];
+    }
+    for (; i < pixels; ++i) {
+        ++lanes[a[i] >> 3];
+        --lanes[b[i] >> 3];
     }
     int distance = 0;
-    for (int n : diff)
-        distance += std::abs(n);
+    for (int bin = 0; bin < 32; ++bin)
+        distance += std::abs(lanes[bin] + lanes[32 + bin] + lanes[64 + bin] + lanes[96 + bin]);
     cut_ = distance > 1.30 * s.pixels();
     if (cut_)
         return;

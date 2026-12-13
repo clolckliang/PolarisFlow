@@ -43,6 +43,15 @@ $env:POLARISFLOW_FRC = '1'
 
 搜索半径默认 6（半像素单位，1080p 下 p95 约 33 ms），可用 `$env:POLARISFLOW_FRC_RADIUS = '4'`（1–16）改回或加大；半径越大画质略好、代价更高，取舍见 [validation.md](validation.md) §5.3。
 
+可选的高级实验（默认关闭）：半径 4 + 粗层候选（`POLARISFLOW_EXP_HIER`）在 1080p 上为 interval p50 33.5 / p95 38.9 ms（48/48 在 41.67 ms 内），合成样片 BBB 35.06 / bikes 27.11，对比默认档 34.13 / 27.02。CPU/Vulkan 输出逐字节一致，但实测数据来自本机 AMD 核显，不等同于 RX 590：
+
+```powershell
+$env:POLARISFLOW_FRC_RADIUS = '4'
+$env:POLARISFLOW_EXP_HIER = '1'
+$env:POLARISFLOW_EXP_HIER_LIMIT = '16'
+$env:POLARISFLOW_EXP_HIER_SCALES = '2'
+```
+
 也可以直接用脚本：
 
 ```powershell
