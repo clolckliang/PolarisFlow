@@ -200,6 +200,21 @@ python tools/real_eval.py "D:\path\to\movie.mkv" --start 400
 .\build-frc\Release\pf-bench.exe --vulkan --radius 4
 ```
 
+### 5.6 被否决的实验：全局时序 CfL（M7 预研）
+
+在合成后按“亮度偏离直接时间混合的幅度”修正 UV：每帧用最小二乘拟合 `chroma = alpha·luma + beta`，输出像素 `U' = U + s·alpha·(Yout − Ynaive)`（`Ynaive` 为同位置直接时间混合），`POLARISFLOW_EXP_CFL` 门控、`_CFL_SCALE` 调强度。`balanced`、radius 6、四组样片：
+
+| 配置 | ts2 30→60 UV | ts2 24→60 UV | BBB UV | bikes UV | flicker（ts2 30 / BBB） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 基线 | 30.116 | 30.857 | 50.174 | 50.460 | 0.835 / 0.961 |
+| s=0.1 | 30.134 | 30.874 | 50.151 | 50.460 | 0.838 / 0.961 |
+| s=0.25 | 30.143 | 30.881 | 50.064 | 50.460 | 0.843 / 0.961 |
+| s=0.5 | 30.107 | 30.839 | 49.793 | 50.456 | 0.852 / 0.962 |
+
+只有合成彩条在弱强度下 +0.02 dB，BBB 单调退化（最高 −0.38），时序 flicker 变差。**否决**：色度不应该跟随“亮度相对直接混合的偏离”，该量主要反映运动/遮挡误差而不是真实的色度变化。
+
+下一步 M7 应改为**逐帧空间 CfL**：在每个源帧内用亮度高频预测色度高频（`U' = U + a·(Y − blur(Y))`），在 warp 采样前/中修正；必须放进共享 `warp.inc` 才能保持 CPU/Vulkan 逐字节一致，且需要先做离线 alpha 实验确认收益。
+
 ## 6. M2 实播记录（PotPlayer + 渲染器包装）
 
 2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。
