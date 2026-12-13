@@ -44,6 +44,27 @@ index,reason,t0_ms,t1_ms,events
 
 `GetRecordReplayText` 生成不含路径/片名的规范化事件序列。自动测试 `diagnosticsReplay` 把记录中的 flush/分段事件回放到一个全新 Harness：源记录跨两段，回放后目标同样得到两段且第一段 `flags==2`（由 flush 关闭），证明分段边界可从一次记录重复。全套 9/9。
 
+## 性能页（OSD-04）
+
+- `IFrcPerf` 提供按阶段滚动统计（128 样本）：`last/avg/p95/max`、样本数、`valid`、`cpu` 标志；
+- 已测量：`lock`（等 pipeline 锁）、`generate`（Pair 搜索+合成提交）、`deliver`（下游 Receive）、`pace`（提交等待）；
+- 明确未支持：`upload/search/readback/synthesis/present` 置 `valid=0`，UI 显示“-”；
+- 内存：`frameBytes = stride*height*3/2`、`bufferedFrames`、`estimatedBytes`（渲染缓冲估算，非 GPU 显存）。
+- 诊断窗口底部显示三行：`gen/lock/deliver/pace`（avg/p95/max ms）、`upload/search/readback/synthesis/present`、内存；`pf-preview --perf` 同时打印到控制台。
+
+实测（1080p→60，5 s）：
+
+```
+perf lock      avg=0.00ms p95=0.00ms max=0.00ms n=128
+perf generate  avg=0.43ms p95=0.56ms max=0.76ms n=128
+perf deliver   avg=16.39ms p95=17.77ms max=20.09ms n=128
+perf pace      avg=16.20ms p95=18.00ms max=19.00ms n=128
+perf upload/search/readback/synthesis/present -
+perf mem frame=337.5KB buffered=2 estimated=675.0KB
+```
+
+`deliver` 与 `pace` 接近帧间隔，说明下游提交在等待显示节奏；GPU 内部阶段与 Present 仍无 API 数据，保持未支持。
+
 ## 仍未完成
 
 - 截图/视觉验收（当前桌面会话抓屏挂起）；

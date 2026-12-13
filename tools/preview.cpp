@@ -259,6 +259,7 @@ constexpr int diagExportCsvId = 102;
 struct DiagWindowState {
     HWND hwnd = nullptr;
     pfvr::IFrcDiag *diag = nullptr;
+    pfvr::IFrcPerf *perf = nullptr;
     std::wstring prefix;
     std::wstring status;
 };
@@ -300,6 +301,40 @@ std::wstring replayText(pfvr::IFrcDiag *diag, std::uint32_t index) {
     if (required && text.size() >= required)
         text.resize(required - 1);
     return text;
+}
+
+std::wstring stageText(const pfvr::FrcPerfStageV1 &stage, const wchar_t *name) {
+    if (!stage.valid)
+        return std::wstring(name) + L" -";
+    wchar_t line[96]{};
+    swprintf_s(line, L"%ls %.1f/%.1f/%.1f", name, double(stage.avgUs) / 1000.0,
+               double(stage.p95Us) / 1000.0, double(stage.maxUs) / 1000.0);
+    return line;
+}
+
+void printPerf(pfvr::IFrcPerf *perf) {
+    if (!perf)
+        return;
+    pfvr::FrcPerfSnapshotV1 snapshot{};
+    snapshot.size = 0;
+    if (FAILED(perf->Read(&snapshot)))
+        return;
+    const wchar_t *names[pfvr::frcPerfStageCount] = {L"lock",   L"generate", L"deliver",
+                                                     L"pace",   L"upload",   L"search",
+                                                     L"readback", L"synthesis", L"present"};
+    for (std::uint32_t stage = 0; stage < pfvr::frcPerfStageCount; ++stage) {
+        const auto &entry = snapshot.stages[stage];
+        if (entry.valid)
+            std::wprintf(L"perf %-9ls avg=%.2fms p95=%.2fms max=%.2fms n=%u\n", names[stage],
+                         double(entry.avgUs) / 1000.0, double(entry.p95Us) / 1000.0,
+                         double(entry.maxUs) / 1000.0, entry.samples);
+        else
+            std::wprintf(L"perf %-9ls -\n", names[stage]);
+    }
+    std::wprintf(L"perf mem frame=%.1fKB buffered=%llu estimated=%.1fKB\n",
+                 double(snapshot.frameBytes) / 1024.0,
+                 static_cast<unsigned long long>(snapshot.bufferedFrames),
+                 double(snapshot.estimatedBytes) / 1024.0);
 }
 
 void exportDiagWindow(bool csv) {
@@ -429,6 +464,32 @@ LRESULT CALLBACK diagWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
             TextOutW(dc, 16, textY, line.c_str(), static_cast<int>(line.size()));
             textY += 18;
         }
+        if (g_diagWindow->perf) {
+            pfvr::FrcPerfSnapshotV1 perf{};
+            perf.size = 0;
+            if (SUCCEEDED(g_diagWindow->perf->Read(&perf))) {
+                const std::wstring line1 =
+                    L"perf  " + stageText(perf.stages[pfvr::frcPerfGenerate], L"gen") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfLockWait], L"lock") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfDeliver], L"deliver") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfPaceWait], L"pace");
+                const std::wstring line2 =
+                    L"      " + stageText(perf.stages[pfvr::frcPerfUpload], L"upload") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfSearch], L"search") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfReadback], L"readback") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfSynthesis], L"synthesis") + L"  " +
+                    stageText(perf.stages[pfvr::frcPerfPresent], L"present");
+                wchar_t memory[192]{};
+                swprintf_s(memory, L"      frame %.1f KB  buffered %llu  estimated %.1f KB",
+                           double(perf.frameBytes) / 1024.0,
+                           static_cast<unsigned long long>(perf.bufferedFrames),
+                           double(perf.estimatedBytes) / 1024.0);
+                const int perfY = client.bottom - 150;
+                TextOutW(dc, 16, perfY, line1.c_str(), static_cast<int>(line1.size()));
+                TextOutW(dc, 16, perfY + 18, line2.c_str(), static_cast<int>(line2.size()));
+                TextOutW(dc, 16, perfY + 36, memory, static_cast<int>(wcslen(memory)));
+            }
+        }
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -437,7 +498,8 @@ LRESULT CALLBACK diagWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
     }
 }
 
-HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, const std::wstring &prefix) {
+HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, pfvr::IFrcPerf *perf,
+                      const std::wstring &prefix) {
     static bool registered = false;
     constexpr wchar_t className[] = L"PolarisFlowDiagWindow";
     if (!registered) {
@@ -455,10 +517,11 @@ HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, const std::wstring &pref
     delete g_diagWindow;
     g_diagWindow = new DiagWindowState;
     g_diagWindow->diag = diag;
+    g_diagWindow->perf = perf;
     g_diagWindow->prefix = prefix;
     g_diagWindow->status = L"ready";
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, className, L"PolarisFlow diagnostics",
-                                WS_OVERLAPPEDWINDOW, 80, 80, 900, 360, owner, nullptr,
+                                WS_OVERLAPPEDWINDOW, 80, 80, 900, 460, owner, nullptr,
                                 GetModuleHandleW(nullptr), nullptr);
     if (!hwnd) {
         delete g_diagWindow;
@@ -466,11 +529,11 @@ HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, const std::wstring &pref
         return nullptr;
     }
     g_diagWindow->hwnd = hwnd;
-    CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 280,
+    CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 380,
                     140, 30, hwnd,
                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagExportJsonId)),
                     GetModuleHandleW(nullptr), nullptr);
-    CreateWindowExW(0, L"BUTTON", L"Export CSV", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 168, 280,
+    CreateWindowExW(0, L"BUTTON", L"Export CSV", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 168, 380,
                     140, 30, hwnd,
                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagExportCsvId)),
                     GetModuleHandleW(nullptr), nullptr);
@@ -490,6 +553,7 @@ int wmain(int argc, wchar_t **argv) {
     bool overlaySelftest = false;
     std::wstring diagExport;
     bool diagWindowEnabled = false;
+    bool perfPrint = false;
     double seekTo = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -511,6 +575,8 @@ int wmain(int argc, wchar_t **argv) {
             diagExport = argv[++i];
         else if (arg == L"--diag-window")
             diagWindowEnabled = true;
+        else if (arg == L"--perf")
+            perfPrint = true;
         else if (arg == L"--seek" && i + 1 < argc)
             seekTo = _wtof(argv[++i]);
         else if (arg.rfind(L"--", 0) != 0)
@@ -651,9 +717,11 @@ int wmain(int argc, wchar_t **argv) {
     renderer->QueryInterface(pfvr::frcSnapshotId, reinterpret_cast<void **>(&snapshotStatus));
     pfvr::IFrcDiag *diagStatus = nullptr;
     renderer->QueryInterface(pfvr::frcDiagId, reinterpret_cast<void **>(&diagStatus));
+    pfvr::IFrcPerf *perfStatus = nullptr;
+    renderer->QueryInterface(pfvr::frcPerfId, reinterpret_cast<void **>(&perfStatus));
     HWND diagWindow = nullptr;
     if (diagWindowEnabled)
-        diagWindow = createDiagWindow(window, diagStatus,
+        diagWindow = createDiagWindow(window, diagStatus, perfStatus,
                                       diagExport.empty() ? L"diag" : diagExport);
     if (diagWindowEnabled)
         std::wprintf(L"diag window=%p\n", diagWindow);
@@ -778,10 +846,14 @@ int wmain(int argc, wchar_t **argv) {
         }
     }
 
+    if (perfPrint)
+        printPerf(perfStatus);
     if (diagWindow)
         DestroyWindow(diagWindow);
     if (diagStatus)
         diagStatus->Release();
+    if (perfStatus)
+        perfStatus->Release();
     delete g_diagWindow;
     g_diagWindow = nullptr;
 

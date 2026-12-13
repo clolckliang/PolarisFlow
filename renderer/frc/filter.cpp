@@ -676,7 +676,8 @@ struct DiagRecord {
 
 class Filter final : public IBaseFilter,
                      public pfvr::IFrcSnapshot,
-                     public pfvr::IFrcDiag {
+                     public pfvr::IFrcDiag,
+                     public pfvr::IFrcPerf {
   public:
     Filter();
     ~Filter();
@@ -730,6 +731,7 @@ class Filter final : public IBaseFilter,
                                                   std::uint32_t chars,
                                                   std::uint32_t *required) override;
     HRESULT STDMETHODCALLTYPE MarkNow() override;
+    HRESULT STDMETHODCALLTYPE Read(pfvr::FrcPerfSnapshotV1 *out) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -925,6 +927,14 @@ class Filter final : public IBaseFilter,
     std::size_t diagCaptureIndex_ = 0;
     pfvr::FrcSegmentV1 diagCaptureSegment_{};
     std::vector<DiagEvent> diagCaptureEvents_;
+    struct PerfRing {
+        std::int64_t samples[128]{};
+        std::uint32_t count = 0, head = 0;
+    };
+    PerfRing perfRings_[pfvr::frcPerfStageCount];
+    std::mutex perfLock_;
+    std::int64_t perfNowUs() const;
+    void perfAdd(std::uint32_t stage, std::int64_t us);
     std::uint64_t milestone_ = 120;
 };
 
@@ -1745,6 +1755,11 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         AddRef();
         return S_OK;
     }
+    if (iid == pfvr::frcPerfId) {
+        *out = static_cast<pfvr::IFrcPerf *>(this);
+        AddRef();
+        return S_OK;
+    }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
 #ifdef PF_RENDERER_MODE
@@ -1763,6 +1778,86 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
 #endif
     *out = static_cast<IBaseFilter *>(this);
     AddRef();
+    return S_OK;
+}
+
+std::int64_t Filter::perfNowUs() const {
+    LARGE_INTEGER counter{}, frequency{};
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart
+               ? static_cast<std::int64_t>(counter.QuadPart * 1000000 / frequency.QuadPart)
+               : 0;
+}
+
+void Filter::perfAdd(std::uint32_t stage, std::int64_t us) {
+    if (stage >= pfvr::frcPerfStageCount)
+        return;
+    std::lock_guard<std::mutex> lock(perfLock_);
+    PerfRing &ring = perfRings_[stage];
+    ring.samples[ring.head] = us;
+    ring.head = (ring.head + 1) % 128;
+    if (ring.count < 128)
+        ++ring.count;
+}
+
+HRESULT Filter::Read(pfvr::FrcPerfSnapshotV1 *out) {
+    if (!out)
+        return E_POINTER;
+    const std::uint32_t requested = out->size;
+    if (requested != 0 && requested < sizeof(pfvr::FrcPerfSnapshotV1))
+        return E_INVALIDARG;
+    pfvr::FrcPerfSnapshotV1 snapshot{};
+    snapshot.size = sizeof(snapshot);
+    snapshot.version = 1;
+    {
+        std::lock_guard<std::mutex> lock(perfLock_);
+        for (std::uint32_t stage = 0; stage < pfvr::frcPerfStageCount; ++stage) {
+            const PerfRing &ring = perfRings_[stage];
+            if (!ring.count)
+                continue;
+            pfvr::FrcPerfStageV1 &entry = snapshot.stages[stage];
+            entry.samples = ring.count;
+            entry.valid = 1;
+            entry.lastUs = ring.samples[(ring.head + 127) % 128];
+            std::int64_t values[128]{};
+            std::int64_t sum = 0, maximum = 0;
+            for (std::uint32_t i = 0; i < ring.count; ++i) {
+                values[i] = ring.samples[i];
+                sum += values[i];
+                if (values[i] > maximum)
+                    maximum = values[i];
+            }
+            std::sort(values, values + ring.count);
+            entry.avgUs = sum / ring.count;
+            entry.maxUs = maximum;
+            entry.p95Us = values[std::min<std::uint32_t>(ring.count - 1, ring.count * 95 / 100)];
+        }
+        snapshot.stages[pfvr::frcPerfLockWait].cpu = 1;
+        snapshot.stages[pfvr::frcPerfGenerate].cpu = 1;
+        snapshot.stages[pfvr::frcPerfDeliver].cpu = 0;
+        snapshot.stages[pfvr::frcPerfPaceWait].cpu = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (format_.valid) {
+            snapshot.frameBytes = static_cast<std::uint64_t>(format_.stride) *
+                                  static_cast<std::uint64_t>(format_.size.height) * 3 / 2;
+            snapshot.bufferedFrames = 2 + pending_.size();
+            snapshot.estimatedBytes = snapshot.frameBytes * snapshot.bufferedFrames;
+            snapshot.memoryValid = 1;
+        }
+    }
+    LARGE_INTEGER counter{}, frequency{};
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    snapshot.qpcMs = frequency.QuadPart
+                         ? static_cast<std::uint64_t>(counter.QuadPart * 1000 / frequency.QuadPart)
+                         : 0;
+    const std::size_t bytes = requested ? requested : sizeof(snapshot);
+    const std::size_t copy = std::min(bytes, sizeof(snapshot));
+    std::memcpy(out, &snapshot, copy);
+    out->size = static_cast<std::uint32_t>(copy);
     return S_OK;
 }
 
@@ -2453,6 +2548,7 @@ void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
         REFERENCE_TIME now = 0;
         clock_->GetTime(&now);
         trace().add(tracePace, traceId_, media, due, (now - began) / 10000);
+        perfAdd(pfvr::frcPerfPaceWait, (now - began) / 10);
         if (scheduled) {
             trace().add(traceLate, traceId_, media, due, (now - due) / 10000);
             const std::int64_t lateUs = (now - due) / 10;
@@ -2707,9 +2803,11 @@ void Filter::deliverBatch(std::vector<std::pair<REFERENCE_TIME, Frame>> &outputs
         }
         const bool preroll = output.first < 0;
         const bool discontinuity = firstOutput_ || gapPending_;
+        const std::int64_t deliverStart = perfNowUs();
         const SinkResult result = output_->deliver(
             View(output.second.data(), output.second.size()), output.first, output.first + span,
             gen, preroll, discontinuity);
+        perfAdd(pfvr::frcPerfDeliver, perfNowUs() - deliverStart);
         // Old-generation deliveries must not touch the new segment's flags or
         // counters after a flush reset.
         if (cancelled(gen)) {
@@ -2755,7 +2853,9 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         ++diagCurrent_.framesIn;
     }
     if (passthroughSegment_) {
+        const std::int64_t forwardStart = perfNowUs();
         const SinkResult result = output_->forward(sample, gen);
+        perfAdd(pfvr::frcPerfDeliver, perfNowUs() - forwardStart);
         count(result);
         logProgress();
         return result == SinkResult::Delivered ? S_OK : S_FALSE;
@@ -2766,14 +2866,18 @@ HRESULT Filter::onSample(IMediaSample *sample) {
             tenBitLogged_ = true;
             noteEvent(L"source: 10-bit passthrough (interpolation needs 8-bit)");
         }
+        const std::int64_t forwardStart = perfNowUs();
         const SinkResult result = output_->forward(sample, gen);
+        perfAdd(pfvr::frcPerfDeliver, perfNowUs() - forwardStart);
         count(result);
         logProgress();
         return result == SinkResult::Delivered ? S_OK : S_FALSE;
     }
     if (!enabled_) {
         // Passthrough keeps the decoder's own sample, timestamps and flags.
+        const std::int64_t forwardStart = perfNowUs();
         const SinkResult result = output_->forward(sample, gen);
+        perfAdd(pfvr::frcPerfDeliver, perfNowUs() - forwardStart);
         count(result);
         logProgress();
         return result == SinkResult::Delivered ? S_OK : S_FALSE;
@@ -2804,7 +2908,9 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         // The pipeline must not be reset while it is pushing, but delivery
         // (pacing and Receive) has to happen outside this lock so a flush can
         // unblock the sink without waiting for our stream thread.
+        const std::int64_t lockStart = perfNowUs();
         std::lock_guard<std::mutex> lock(pipelineLock_);
+        perfAdd(pfvr::frcPerfLockWait, perfNowUs() - lockStart);
         if (cancelled(gen))
             return S_FALSE;
         REFERENCE_TIME pts = 0, ptsStop = 0;
@@ -2869,12 +2975,16 @@ HRESULT Filter::onSample(IMediaSample *sample) {
             }
         };
         if (!forwardSelf) {
+            const std::int64_t generateStart = perfNowUs();
             pipeline_->push(View(source, std::size_t(format_.packed())), emit);
+            perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
             ++segmentIndex_;
         }
     }
     if (forwardSelf) {
+        const std::int64_t forwardStart = perfNowUs();
         const SinkResult result = output_->forward(sample, gen);
+        perfAdd(pfvr::frcPerfDeliver, perfNowUs() - forwardStart);
         count(result);
         logProgress();
         return result == SinkResult::Delivered ? S_OK : S_FALSE;
@@ -2909,9 +3019,11 @@ HRESULT Filter::onEndOfStream() {
                     outputs.emplace_back(entry.first, std::move(entry.second));
                 pending_.clear();
             }
+            const std::int64_t generateStart = perfNowUs();
             pipeline_->end([&](const frc::Slot &slot, View frame) {
                 outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
             });
+            perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
         }
         deliverBatch(outputs, gen, span);
     }

@@ -1459,6 +1459,40 @@ void diagnosticsReplay() {
     check(source.filter->Stop(), "stop source");
     check(target.filter->Stop(), "stop target");
 }
+
+// OSD-04: wrapper-level stage timings and the unsupported GPU/Present columns.
+void perfApi() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness h;
+    for (int i = 0; i < 6; ++i)
+        h.push(64, REFERENCE_TIME(i) * 416667);
+    pfvr::IFrcPerf *perf = nullptr;
+    check(h.filter->QueryInterface(pfvr::frcPerfId, reinterpret_cast<void **>(&perf)),
+          "performance interface");
+    pfvr::FrcPerfSnapshotV1 snapshot{};
+    snapshot.size = 0;
+    check(perf->Read(&snapshot), "read performance snapshot");
+    require(snapshot.version == 1 && snapshot.size == sizeof(pfvr::FrcPerfSnapshotV1),
+            "performance header");
+    require(snapshot.stages[pfvr::frcPerfGenerate].valid == 1 &&
+                snapshot.stages[pfvr::frcPerfGenerate].samples > 0,
+            "generate stage measured");
+    require(snapshot.stages[pfvr::frcPerfDeliver].valid == 1 &&
+                snapshot.stages[pfvr::frcPerfDeliver].samples > 0,
+            "deliver stage measured");
+    require(snapshot.stages[pfvr::frcPerfGenerate].cpu == 1 &&
+                snapshot.stages[pfvr::frcPerfDeliver].cpu == 0,
+            "CPU and wait stages are distinguished");
+    require(snapshot.stages[pfvr::frcPerfLockWait].valid == 1, "lock wait measured");
+    require(snapshot.stages[pfvr::frcPerfPresent].valid == 0, "present stays unsupported");
+    require(snapshot.stages[pfvr::frcPerfSynthesis].valid == 0,
+            "GPU synthesis stays unsupported");
+    require(snapshot.memoryValid == 1 && snapshot.frameBytes > 0 && snapshot.estimatedBytes > 0,
+            "memory estimate present");
+    perf->Release();
+    check(h.filter->Stop(), "stop performance filter");
+}
 } // namespace
 
 int main() {
@@ -1481,6 +1515,7 @@ int main() {
     snapshotApi();
     diagnosticsApi();
     diagnosticsReplay();
+    perfApi();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

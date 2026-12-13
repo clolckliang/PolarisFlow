@@ -127,6 +127,46 @@ struct IFrcDiag : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE MarkNow() = 0;
 };
 
+// OSD-04 performance page. Stage indexes are stable; unsupported stages keep
+// valid=0 so the UI prints "-" instead of zero.
+enum FrcPerfStage : std::uint32_t {
+    frcPerfLockWait = 0,
+    frcPerfGenerate,
+    frcPerfDeliver,
+    frcPerfPaceWait,
+    frcPerfUpload,
+    frcPerfSearch,
+    frcPerfReadback,
+    frcPerfSynthesis,
+    frcPerfPresent,
+    frcPerfStageCount,
+};
+struct FrcPerfStageV1 {
+    std::int64_t lastUs = 0;
+    std::int64_t avgUs = 0;
+    std::int64_t p95Us = 0;
+    std::int64_t maxUs = 0;
+    std::uint32_t cpu = 0; // 1 = CPU work, 0 = waiting/GPU/downstream
+    std::uint32_t samples = 0;
+    std::uint32_t valid = 0;
+};
+struct FrcPerfSnapshotV1 {
+    std::uint32_t size = sizeof(FrcPerfSnapshotV1);
+    std::uint32_t version = 1;
+    std::uint64_t qpcMs = 0;
+    std::uint64_t frameBytes = 0;
+    std::uint64_t bufferedFrames = 0;
+    std::uint64_t estimatedBytes = 0;
+    std::uint32_t memoryValid = 0;
+    std::uint32_t reserved = 0;
+    FrcPerfStageV1 stages[frcPerfStageCount]{};
+};
+inline constexpr GUID frcPerfId = {
+    0x4b2f9a61, 0x8c37, 0x4d0e, {0x9a, 0x74, 0x3e, 0xb1, 0x52, 0x88, 0x6d, 0x05}};
+struct IFrcPerf : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Read(FrcPerfSnapshotV1 *out) = 0;
+};
+
 // Creates the frame interpolation filter. The caller owns the returned reference.
 HRESULT createFilter(REFIID iid, void **out);
 // Creates the read-only property page. The caller owns the returned reference.
