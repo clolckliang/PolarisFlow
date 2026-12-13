@@ -19,6 +19,21 @@ int hierarchicalScales() {
     return value >= 4 ? 4 : 2;
 }
 
+int coarseRadiusCap() {
+    int value = 4;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_HIER_CRADIUS") == 0 &&
+        required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_HIER_CRADIUS"))
+        value = std::atoi(env);
+#endif
+    return std::min(16, std::max(1, value));
+}
+
 int mergeMinAverage() {
     int value = 0;
 #ifdef _MSC_VER
@@ -108,7 +123,7 @@ void Pair::collectCoarse(int limitOverride) {
         Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
         a = reduceFrame(from, scale == 2 ? a_ : View(a), low);
         b = reduceFrame(from, scale == 2 ? b_ : View(b), low);
-        Search grid{std::min(4, (limit + scale - 1) / scale), 4, 2};
+        Search grid{std::min(coarseRadiusCap(), (limit + scale - 1) / scale), 4, 2};
         auto coarse = matcher_.estimate(low, a, b, grid);
         verify(low, coarse, grid);
         // Keep the coarse fields only: the reduced frames are no longer needed
@@ -133,3 +148,4 @@ void Pair::extendSearch(int limitOverride) {
     mergeCoarse(limitOverride);
 }
 } // namespace polaris
+

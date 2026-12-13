@@ -46,6 +46,21 @@ int hierarchicalScales() {
 #endif
     return value >= 4 ? 4 : 2;
 }
+
+int coarseRadiusCap() {
+    int value = 4;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_HIER_CRADIUS") == 0 &&
+        required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_HIER_CRADIUS"))
+        value = std::atoi(env);
+#endif
+    return std::min(16, std::max(1, value));
+}
 } // namespace
 Frame reduceFrame(Size s, View input, Size half) {
     Frame output(half.bytes(), 128);
@@ -103,7 +118,7 @@ bool Pair::estimateMulti(Search fine, int limit) {
         Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
         reducedA.push_back(reduceFrame(from, scale == 2 ? a_ : View(reducedA.back()), low));
         reducedB.push_back(reduceFrame(from, scale == 2 ? b_ : View(reducedB.back()), low));
-        Search grid{std::min(4, (limit + scale - 1) / scale), 4, 2};
+        Search grid{std::min(coarseRadiusCap(), (limit + scale - 1) / scale), 4, 2};
         inputs.push_back({low, View(reducedA.back()), View(reducedB.back()), grid, scale});
         from = low;
     }
@@ -253,3 +268,4 @@ Frame Pair::render(double t) const {
     return out;
 }
 } // namespace polaris
+

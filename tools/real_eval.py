@@ -12,8 +12,12 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import metrics  # noqa: E402
 
 WIDTH, HEIGHT = 320, 180
 
@@ -31,6 +35,7 @@ def main():
     parser.add_argument("--converter", default="build-vk/Release/pf-convert.exe")
     parser.add_argument("--radius", default="6")
     parser.add_argument("--reach", default="1.2")
+    parser.add_argument("--vulkan", action="store_true")
     args = parser.parse_args()
     ffmpeg = shutil.which("ffmpeg")
     converter = os.path.abspath(args.converter)
@@ -58,20 +63,31 @@ def main():
             ("hier", {"POLARISFLOW_EXP_HIER": "1",
                       "POLARISFLOW_EXP_HIER_LIMIT": "16",
                       "POLARISFLOW_EXP_HIER_SCALES": "2"}, "4"),
+            ("hier-wide", {"POLARISFLOW_EXP_HIER": "1",
+                           "POLARISFLOW_EXP_HIER_LIMIT": "32",
+                           "POLARISFLOW_EXP_HIER_SCALES": "4",
+                           "POLARISFLOW_EXP_HIER_CRADIUS": "9",
+                           "POLARISFLOW_EXP_WINDOW": "1",
+                           "POLARISFLOW_EXP_WINDOW_REACH": "1.2"}, "4"),
         )
         for tag, extra, radius in variants:
             env = os.environ.copy()
             env.update(extra)
             if os.path.exists(out):
                 os.remove(out)
-            subprocess.run([converter, str(WIDTH), str(HEIGHT), "12", "24", src, out,
-                            str(radius), "--mode=balanced"],
+            command = [converter, str(WIDTH), str(HEIGHT), "12", "24", src, out,
+                       str(radius), "--mode=balanced"]
+            if args.vulkan:
+                command.append("--vulkan")
+            subprocess.run(command,
                            check=True, env=env, stdout=subprocess.DEVNULL)
             frames = np.fromfile(out, dtype=np.uint8).reshape(-1, HEIGHT * 3 // 2, WIDTH)
             odd = np.arange(1, min(len(frames), args.frames), 2)
             y = psnr(frames[odd, :HEIGHT], truth[odd, :HEIGHT])
             uv = psnr(frames[odd, HEIGHT:], truth[odd, HEIGHT:])
-            print(f"{tag}: frames={len(frames)} odd={len(odd)} Y={y:.3f} UV={uv:.3f}")
+            flicker = metrics.temporal_ratio(truth, frames, odd)
+            print(f"{tag}: frames={len(frames)} odd={len(odd)} Y={y:.3f} UV={uv:.3f} "
+                  f"flicker={flicker:.3f}")
 
 
 if __name__ == "__main__":
