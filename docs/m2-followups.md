@@ -53,3 +53,11 @@
 - **锁内推送、锁外交付**：`onSample`/`onEndOfStream` 在锁内把生成帧**拷贝**到局部列表，释放锁后再 `pace`/`Receive`；因此刷新不必等下游阻塞调用。旧代次在推送后与每帧交付前各检查一次，取消的帧计入 `cancelled_` 且不发送。
 - **结果分类**：`deliver`/`forward` 返回 `Delivered/S_OK`、`Rejected/S_FALSE`、`Failed`、`Cancelled`。拒收置 `stalled_`，后续样本直接 `S_FALSE`（不计数），直到 `EndFlush`/`Run` 清除；失败只终止当前批次。成功数只统计 `S_OK`，拒收/失败/取消分别计数（`FrcCounters` ABI 未变，`dropped` 为合计，细分见 sync 日志）。
 - **自动测试**：`flushDuringDelivery`（下游 `Receive` 内屏障，另一线程 `BeginFlush` 2 s 内完成、无死锁、刷新后只出现新段像素）与 `rejectionStopsSending`（第 2 个交付被拒只计 1 次成功、后续样本停止、刷新后恢复）。`pace` 屏障无法在测试里稳定构造（独立 MPC-VR 未运行时拒收样本），留待 AV-05 实播观察，生产代码已用事件唤醒。
+
+### AV-03 调度时钟（已完成，实播验证并入 AV-05）
+
+- **时基公式**：新增 `renderer/frc/timing.hpp` 的 `Presentation`：`due = Run.tStart + (samplePTS − NewSegment.start) / rate`。`Run` 保存 `tStart`，`onNewSegment` 保存段起点与 rate；刷新、停止、换钟时清空，`Run` 重新建立。首次到达时间不再是基准，只在 `Run/NewSegment` 缺失时作为**降级**锚点（sync 日志中表现为无 `late` 事件）。
+- **唯一调度者**：`innerInGraph_`（内层在图中、自己等时钟）时 wrapper 不 `pace`；无 `clock_` 时不等待（降级路径，不补偿固定延迟）。透传 `forward` 现在也走同一 `pace`，避免“插帧有节拍、透传抢跑”。
+- **提交晚点**：同一时钟域内 `late = now − due`，在 `pace` 退出时写 `late` 事件（100 ns 单位，日志换算为 ms）；它只表示“相对图起点晚提交”，不是音画差，音画差留给 AV-05 实测。
+- **自动测试**：`timingFormula` 覆盖段起点映射到 tStart、41.67 ms 帧间隔、2×/0.5×、负 PTS 预滚、`lateBy` 同钟域、以及与到达时刻无关；发现负 PTS 与变速时先按公式输出（策略细化在 AV-04）。
+- **未测**：假时钟注入 0/40/80 ms 首帧延迟的整图测试仍受“独立 MPC-VR 空闲拒收”限制；实播的 `pace`/`late` 行为在 AV-05 用 sync 日志与真实音频对照验证。

@@ -1,6 +1,7 @@
 // Drives the filter through a real DirectShow graph: fake upstream pin -> filter ->
 // recording sink. Covers connection, allocator negotiation, delivery, flush and EOS.
 #include "frc/filter.hpp"
+#include "frc/timing.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #include <atomic>
@@ -1105,6 +1106,26 @@ void rejectionStopsSending() {
     require(harness.recorder.records.back().data[0] == 192,
             "recovered frames carry the new segment pixels");
 }
+
+// AV-03: the presentation target depends on Run.tStart, the segment start and
+// its rate, never on when a sample happened to arrive.
+void timingFormula() {
+    pfvr::Presentation p{};
+    require(!p.valid(), "no timeline before Run");
+    p = {10000000, 40000000, 1.0, true};
+    require(p.due(40000000) == 10000000, "segment start maps to tStart");
+    require(p.due(40416667) == 10416667, "first frame maps to tStart + 41.67 ms");
+    require(p.due(40833334) == 10833334, "target is arrival independent");
+    p.rate = 2.0;
+    require(p.due(40833334) == 10416667, "2x rate halves the segment-relative time");
+    p.rate = 0.5;
+    require(p.due(40833334) == 11666668, "0.5x rate doubles the segment-relative time");
+    p = {0, 0, 1.0, true};
+    require(p.due(-1000000) == -1000000, "preroll maps before tStart");
+    require(p.lateBy(5000, 0) == 5000, "lateness is measured in the same clock domain");
+    p.known = false;
+    require(!p.valid(), "unknown timeline is not used");
+}
 } // namespace
 
 int main() {
@@ -1119,6 +1140,7 @@ int main() {
     segmentSwitch();
     flushDuringDelivery();
     rejectionStopsSending();
+    timingFormula();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

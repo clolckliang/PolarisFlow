@@ -2,6 +2,7 @@
 // Passthrough by default; POLARISFLOW_FRC=1 enables interpolation.
 #include "frc/filter.hpp"
 #include "frc/pipeline.hpp"
+#include "frc/timing.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -54,6 +55,7 @@ enum TraceCode : int {
     tracePace,
     traceDeliver,
     traceReceive,
+    traceLate,
     traceStop,
     traceEndOfStream,
 };
@@ -100,6 +102,7 @@ const wchar_t *traceName(int code) {
     case tracePace: return L"pace";
     case traceDeliver: return L"deliver";
     case traceReceive: return L"receive";
+    case traceLate: return L"late";
     case traceStop: return L"stop";
     case traceEndOfStream: return L"eos";
     default: return L"other";
@@ -752,6 +755,7 @@ class Filter final : public IBaseFilter {
     REFERENCE_TIME clockBase_ = 0;
     REFERENCE_TIME mediaBase_ = 0;
     bool hasBase_ = false;
+    pfvr::Presentation presentation_;
     std::atomic<bool> pacing_{false};
     IBasicVideo *innerBasic_ = nullptr;
     IVideoWindow *innerWindow_ = nullptr;
@@ -1211,6 +1215,13 @@ SinkResult OutputPin::forward(IMediaSample *sample, std::uint64_t gen) {
         return SinkResult::Cancelled;
     if (!sink_)
         return SinkResult::Failed;
+#ifdef PF_RENDERER_MODE
+    if (!owner()->innerInGraph()) {
+        REFERENCE_TIME start = 0, stop = 0;
+        if (SUCCEEDED(sample->GetTime(&start, &stop)))
+            owner()->pace(start, gen);
+    }
+#endif
     sample->AddRef();
     const HRESULT hr = sink_->Receive(sample);
     trace().add(traceReceive, owner()->traceId(), hr);
@@ -1725,18 +1736,28 @@ void Filter::forwardState(FILTER_STATE state) {
 void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
     if (innerInGraph_ || !clock_ || !pacing_.load() || cancelled(gen))
         return;
-    if (!hasBase_) {
-        clock_->GetTime(&clockBase_);
-        mediaBase_ = media;
-        hasBase_ = true;
+    // Prefer the graph's own timeline: due = tStart + (media - segment) / rate.
+    // Only fall back to the first-arrival anchor when Run/NewSegment never ran.
+    const bool scheduled = presentation_.valid();
+    REFERENCE_TIME due = 0;
+    if (scheduled) {
+        due = presentation_.due(media);
+    } else {
+        if (!hasBase_) {
+            clock_->GetTime(&clockBase_);
+            mediaBase_ = media;
+            hasBase_ = true;
+        }
+        due = clockBase_ + (media - mediaBase_);
     }
-    REFERENCE_TIME due = clockBase_ + (media - mediaBase_);
     REFERENCE_TIME began = 0;
     clock_->GetTime(&began);
     auto finish = [&] {
         REFERENCE_TIME now = 0;
         clock_->GetTime(&now);
         trace().add(tracePace, traceId_, media, due, (now - began) / 10000);
+        if (scheduled)
+            trace().add(traceLate, traceId_, media, due, (now - due) / 10000);
     };
     for (;;) {
         if (!pacing_.load() || state_ != State_Running || cancelled(gen)) {
@@ -1751,6 +1772,11 @@ void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
         }
         // A seek or a long stall should not make us sleep through the gap.
         if (due - now > 5000000) {
+            if (scheduled) {
+                // Clock and graph start disagree by seconds; present now.
+                finish();
+                return;
+            }
             clockBase_ = now;
             mediaBase_ = media;
             finish();
@@ -2087,6 +2113,7 @@ void Filter::onFlush(bool begin) {
             baseKnown_ = false;
 #ifdef PF_RENDERER_MODE
             hasBase_ = false;
+            presentation_ = {};
             pacing_ = false;
 #endif
         }
@@ -2118,6 +2145,8 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
         pipeline_->reset();
 #ifdef PF_RENDERER_MODE
     hasBase_ = false;
+    presentation_.segment = start;
+    presentation_.rate = rate > 0.0 ? rate : 1.0;
 #endif
     if (output_)
         output_->forwardNewSegment(start, stop, rate);
@@ -2137,6 +2166,7 @@ HRESULT Filter::Stop() {
         baseKnown_ = false;
 #ifdef PF_RENDERER_MODE
         hasBase_ = false;
+        presentation_ = {};
         pacing_ = false;
 #endif
     }
@@ -2172,6 +2202,8 @@ HRESULT Filter::Run(REFERENCE_TIME tStart) {
 #ifdef PF_RENDERER_MODE
     forwardState(State_Running);
     hasBase_ = false;
+    presentation_.start = tStart;
+    presentation_.known = true;
     pacing_ = true;
 #endif
     return S_OK;
@@ -2191,6 +2223,9 @@ HRESULT Filter::SetSyncSource(IReferenceClock *clock) {
         clock_->Release();
     clock_ = clock;
     trace().add(traceClock, traceId_, clock ? 1 : 0);
+#ifdef PF_RENDERER_MODE
+    presentation_ = {};
+#endif
 #ifdef PF_RENDERER_MODE
     if (std::getenv("POLARISFLOW_FRC_INNER_CLOCK") && SUCCEEDED(ensureInner())) {
         IMediaFilter *media = nullptr;
