@@ -30,6 +30,35 @@ float occlusionMl() {
     return value > 0.0f ? value : 100.0f;
 }
 
+int windowRadius() {
+    int value = 0;
+#ifdef _MSC_VER
+    char buffer[8]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_WINDOW") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_WINDOW"))
+        value = std::atoi(env);
+#endif
+    return std::clamp(value, 0, 2);
+}
+
+float windowReach(int radius) {
+    float value = 0.0f;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_WINDOW_REACH") == 0 &&
+        required)
+        value = float(std::atof(buffer));
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_WINDOW_REACH"))
+        value = float(std::atof(env));
+#endif
+    return value > 0.0f ? value : float(radius) + 0.5f;
+}
+
 // MVU MakeVectorOcclusionMask on our block grid: a block is occluded when its
 // vector converges towards its right/bottom neighbour. occl * 80/(ml*step*pel)
 // saturates the 0..1 mask, matching ByteOccMask's occnorm scaling.
@@ -125,19 +154,39 @@ Frame Pair::synthesize(double phase) const {
                 if (error > 32 && cycle > 2)
                     continue;
                 float trust = (1 - time) / (1 + cycle + error / 16);
-                visit(axis(i + time * gx, cols), axis(j + time * gy, rows), cols,
-                      [&](int k, float w) {
-                          // The occluding side only dominates as this direction's
-                          // time grows; near the source frame the other side wins.
-                          const float mask =
-                              occ.empty()
-                                  ? 1.0f
-                                  : std::max(0.0f, 1.0f - occ[std::size_t(k)] * time);
-                          Cell &cell = cells[k];
-                          cell.x += w * trust * mask * sign * dx;
-                          cell.y += w * trust * mask * sign * dy;
-                          cell.weight += w * trust * mask;
-                      });
+                auto add = [&](int k, float w) {
+                    // The occluding side only dominates as this direction's
+                    // time grows; near the source frame the other side wins.
+                    const float mask =
+                        occ.empty() ? 1.0f
+                                    : std::max(0.0f, 1.0f - occ[std::size_t(k)] * time);
+                    Cell &cell = cells[k];
+                    cell.x += w * trust * mask * sign * dx;
+                    cell.y += w * trust * mask * sign * dy;
+                    cell.weight += w * trust * mask;
+                };
+                const int radius = windowRadius();
+                if (radius == 0) {
+                    visit(axis(i + time * gx, cols), axis(j + time * gy, rows), cols, add);
+                } else {
+                    // Overlap window: spread each block's vote over a cosine
+                    // kernel instead of the four nearest grid cells.
+                    const float cx = i + time * gx, cy = j + time * gy;
+                    const int x0 = std::max(0, int(std::floor(cx)) - radius);
+                    const int x1 = std::min(cols - 1, int(std::floor(cx)) + radius + 1);
+                    const int y0 = std::max(0, int(std::floor(cy)) - radius);
+                    const int y1 = std::min(rows - 1, int(std::floor(cy)) + radius + 1);
+                    const float reach = windowReach(radius);
+                    for (int cj = y0; cj <= y1; ++cj)
+                        for (int ci = x0; ci <= x1; ++ci) {
+                            const float ddx = float(ci) - cx, ddy = float(cj) - cy;
+                            const float distance = std::sqrt(ddx * ddx + ddy * ddy);
+                            if (distance > reach)
+                                continue;
+                            const float w = 0.5f * (1.0f + std::cos(3.14159265f * distance / reach));
+                            add(cj * cols + ci, w);
+                        }
+                }
             }
     };
     project(fields_.forward, fields_.reverse, t, 1, occForward);
