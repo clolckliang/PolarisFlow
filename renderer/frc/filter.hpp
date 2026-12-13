@@ -77,6 +77,42 @@ struct IFrcSnapshot : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Read(FrcSnapshotV1 *out) = 0;
 };
 
+// OSD-03 diagnostics: per-segment timeline and bounded anomaly records.
+// Export methods return text only; the caller writes the file and decides
+// where it goes. No media path, title or pixel data is ever included.
+struct FrcSegmentV1 {
+    std::uint32_t size = sizeof(FrcSegmentV1);
+    std::uint32_t version = 1;
+    std::uint64_t startQpcMs = 0;
+    std::uint64_t endQpcMs = 0; // 0 while the segment is still open
+    std::int64_t segmentStart100ns = 0;
+    double rate = 1.0;
+    std::uint64_t framesIn = 0, framesOut = 0;
+    std::uint64_t rejected = 0, failed = 0, cancelled = 0;
+    std::int64_t lateMaxUs = 0;
+    std::uint32_t path = 0;
+    std::uint32_t bits = 0;
+    std::uint32_t flags = 0; // 1 = opened, 2 = closed by flush, 4 = eos, 8 = stop
+};
+inline constexpr GUID frcDiagId = {
+    0x7c93a2d5, 0x4b18, 0x4f77, {0x8d, 0x31, 0x6a, 0x2e, 0xc4, 0x59, 0x10, 0x83}};
+struct IFrcDiag : IUnknown {
+    // Copy up to capacity segments; count = written, total = available.
+    virtual HRESULT STDMETHODCALLTYPE GetTimeline(FrcSegmentV1 *segments, std::uint32_t capacity,
+                                                  std::uint32_t *count,
+                                                  std::uint32_t *total) = 0;
+    // format 0 = JSON, 1 = CSV. Buffer may be null to query the required size.
+    virtual HRESULT STDMETHODCALLTYPE GetTimelineText(std::uint32_t format, wchar_t *buffer,
+                                                      std::uint32_t chars,
+                                                      std::uint32_t *required) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRecordCount(std::uint32_t *count) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRecordText(std::uint32_t index, std::uint32_t format,
+                                                    wchar_t *buffer, std::uint32_t chars,
+                                                    std::uint32_t *required) = 0;
+    // Manual mark: captures roughly the previous/next five seconds of events.
+    virtual HRESULT STDMETHODCALLTYPE MarkNow() = 0;
+};
+
 // Creates the frame interpolation filter. The caller owns the returned reference.
 HRESULT createFilter(REFIID iid, void **out);
 // Creates the read-only property page. The caller owns the returned reference.

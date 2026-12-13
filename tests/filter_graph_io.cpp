@@ -1329,6 +1329,56 @@ void snapshotApi() {
     }
     _putenv_s("POLARISFLOW_FRC", "1");
 }
+
+// OSD-03: segments, manual mark and JSON/CSV text export.
+void diagnosticsApi() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness h;
+    h.push(64, 0);
+    h.push(64, 416667);
+    h.push(64, 833333);
+    check(h.input->BeginFlush(), "flush begin");
+    check(h.input->EndFlush(), "flush end");
+    h.push(64, 1250000);
+    h.push(64, 1666667);
+
+    pfvr::IFrcDiag *diag = nullptr;
+    check(h.filter->QueryInterface(pfvr::frcDiagId, reinterpret_cast<void **>(&diag)),
+          "diagnostics interface");
+    std::uint32_t count = 0, total = 0;
+    check(diag->GetTimeline(nullptr, 0, &count, &total), "timeline size query");
+    require(total >= 2, "flush starts a second segment");
+    std::vector<pfvr::FrcSegmentV1> segments(total);
+    check(diag->GetTimeline(segments.data(), total, &count, &total), "timeline copy");
+    require(count == total, "timeline copies every segment");
+    require(segments[0].flags == 2, "first segment closed by flush");
+
+    std::uint32_t required = 0;
+    check(diag->GetTimelineText(0, nullptr, 0, &required), "timeline json size");
+    std::wstring json(required, L'\0');
+    check(diag->GetTimelineText(0, json.data(), required, &required), "timeline json copy");
+    require(json.find(L"\"segments\"") != std::wstring::npos, "timeline json has segments");
+
+    check(diag->MarkNow(), "manual mark");
+    std::uint32_t records = 0;
+    check(diag->GetRecordCount(&records), "record count");
+    require(records >= 1, "manual mark creates a record immediately");
+    std::uint32_t recordRequired = 0;
+    check(diag->GetRecordText(0, 0, nullptr, 0, &recordRequired), "record json size");
+    std::wstring record(recordRequired, L'\0');
+    check(diag->GetRecordText(0, 0, record.data(), recordRequired, &recordRequired),
+          "record json copy");
+    require(record.find(L"\"events\"") != std::wstring::npos, "record json has events");
+
+    std::uint32_t csvRequired = 0;
+    check(diag->GetTimelineText(1, nullptr, 0, &csvRequired), "timeline csv size");
+    std::wstring csv(csvRequired, L'\0');
+    check(diag->GetTimelineText(1, csv.data(), csvRequired, &csvRequired), "timeline csv copy");
+    require(csv.find(L"start_ms") != std::wstring::npos, "timeline csv header");
+    diag->Release();
+    check(h.filter->Stop(), "stop diagnostics filter");
+}
 } // namespace
 
 int main() {
@@ -1349,6 +1399,7 @@ int main() {
     missingStampInsideSegment();
     eosAfterRejection();
     snapshotApi();
+    diagnosticsApi();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <dshow.h>
 #include <string>
+#include <fstream>
 #include <windows.h>
 
 namespace {
@@ -238,6 +239,18 @@ bool runOverlaySelftest(HWND owner) {
     overlay.destroy();
     return ok;
 }
+
+bool writeUtf8(const std::wstring &path, const std::wstring &text) {
+    const int bytes =
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0)
+        return false;
+    std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, utf8.data(), bytes, nullptr, nullptr);
+    std::ofstream file(path, std::ios::binary);
+    file.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+    return file.good();
+}
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
@@ -248,6 +261,7 @@ int wmain(int argc, wchar_t **argv) {
     bool resizeTest = false;
     bool overlayEnabled = false;
     bool overlaySelftest = false;
+    std::wstring diagExport;
     double seekTo = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -265,6 +279,8 @@ int wmain(int argc, wchar_t **argv) {
             overlayEnabled = true;
         else if (arg == L"--overlay-selftest")
             overlaySelftest = true;
+        else if (arg == L"--diag-export" && i + 1 < argc)
+            diagExport = argv[++i];
         else if (arg == L"--seek" && i + 1 < argc)
             seekTo = _wtof(argv[++i]);
         else if (arg.rfind(L"--", 0) != 0)
@@ -472,6 +488,15 @@ int wmain(int argc, wchar_t **argv) {
                          static_cast<unsigned long long>(counters.dropped),
                          sampleLuminance(window));
             ++tick;
+            if (tick == 2 && !diagExport.empty()) {
+                pfvr::IFrcDiag *diag = nullptr;
+                if (SUCCEEDED(renderer->QueryInterface(pfvr::frcDiagId,
+                                                       reinterpret_cast<void **>(&diag))) &&
+                    diag) {
+                    diag->MarkNow();
+                    diag->Release();
+                }
+            }
             if (tick == 3) {
                 if (snapshot(window, L"preview.bmp"))
                     std::puts("snapshot saved");
@@ -480,6 +505,37 @@ int wmain(int argc, wchar_t **argv) {
         Sleep(30);
     }
     std::puts("loop end");
+
+    if (!diagExport.empty()) {
+        pfvr::IFrcDiag *diag = nullptr;
+        const HRESULT diagHr = renderer->QueryInterface(
+            pfvr::frcDiagId, reinterpret_cast<void **>(&diag));
+        if (SUCCEEDED(diagHr) && diag) {
+            auto dump = [&](std::uint32_t format, const std::wstring &path, int record) {
+                std::uint32_t required = 0;
+                const HRESULT sizeHr =
+                    record >= 0
+                        ? diag->GetRecordText(static_cast<std::uint32_t>(record), format, nullptr,
+                                              0, &required)
+                        : diag->GetTimelineText(format, nullptr, 0, &required);
+                if (FAILED(sizeHr) || !required)
+                    return;
+                std::wstring text(required, L'\0');
+                const HRESULT hr =
+                    record >= 0
+                        ? diag->GetRecordText(static_cast<std::uint32_t>(record), format,
+                                              text.data(), required, &required)
+                        : diag->GetTimelineText(format, text.data(), required, &required);
+                if (SUCCEEDED(hr) && writeUtf8(path, text))
+                    std::wprintf(L"diag: %ls\n", path.c_str());
+            };
+            dump(0, diagExport + L"-timeline.json", -1);
+            dump(1, diagExport + L"-timeline.csv", -1);
+            dump(0, diagExport + L"-record0.json", 0);
+            dump(1, diagExport + L"-record0.csv", 0);
+            diag->Release();
+        }
+    }
 
     if (control)
         control->Stop();

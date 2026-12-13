@@ -649,7 +649,34 @@ class OutputPin final : public PinBase {
     bool deliveryLogged_ = false;
 };
 
-class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
+enum DiagEventType : std::uint32_t {
+    diagSegmentBegin = 1,
+    diagSegmentEnd,
+    diagFlushBegin,
+    diagFlushEnd,
+    diagReject,
+    diagFailure,
+    diagCancel,
+    diagLate,
+    diagMark,
+    diagStop,
+    diagEndOfStream,
+};
+struct DiagEvent {
+    std::uint64_t qpcMs = 0;
+    std::uint32_t type = 0;
+    std::int64_t a = 0, b = 0;
+};
+struct DiagRecord {
+    std::uint32_t reason = 0;
+    std::uint64_t t0 = 0, t1 = 0;
+    pfvr::FrcSegmentV1 segment{};
+    std::vector<DiagEvent> events;
+};
+
+class Filter final : public IBaseFilter,
+                     public pfvr::IFrcSnapshot,
+                     public pfvr::IFrcDiag {
   public:
     Filter();
     ~Filter();
@@ -688,6 +715,16 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
         return E_NOTIMPL;
     }
     HRESULT STDMETHODCALLTYPE Read(pfvr::FrcSnapshotV1 *out) override;
+    HRESULT STDMETHODCALLTYPE GetTimeline(pfvr::FrcSegmentV1 *segments, std::uint32_t capacity,
+                                          std::uint32_t *count, std::uint32_t *total) override;
+    HRESULT STDMETHODCALLTYPE GetTimelineText(std::uint32_t format, wchar_t *buffer,
+                                              std::uint32_t chars,
+                                              std::uint32_t *required) override;
+    HRESULT STDMETHODCALLTYPE GetRecordCount(std::uint32_t *count) override;
+    HRESULT STDMETHODCALLTYPE GetRecordText(std::uint32_t index, std::uint32_t format,
+                                            wchar_t *buffer, std::uint32_t chars,
+                                            std::uint32_t *required) override;
+    HRESULT STDMETHODCALLTYPE MarkNow() override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -727,6 +764,26 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
             ++dropped_;
             break;
         case SinkResult::Cancelled: ++cancelled_; break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(diagLock_);
+            if (diagSegmentOpen_) {
+                switch (result) {
+                case SinkResult::Delivered: ++diagCurrent_.framesOut; break;
+                case SinkResult::Rejected: ++diagCurrent_.rejected; break;
+                case SinkResult::Failed: ++diagCurrent_.failed; break;
+                case SinkResult::Cancelled: ++diagCurrent_.cancelled; break;
+                }
+            }
+        }
+        if (result == SinkResult::Rejected) {
+            diagAdd(diagReject, 0, 0);
+            diagAnomaly(diagReject);
+        } else if (result == SinkResult::Failed) {
+            diagAdd(diagFailure, 0, 0);
+            diagAnomaly(diagFailure);
+        } else if (result == SinkResult::Cancelled) {
+            diagAdd(diagCancel, 0, 0);
         }
 #ifdef PF_RENDERER_MODE
         updateOsd();
@@ -841,6 +898,28 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
     std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
     unsigned traceId_ = 0;
     long long sampleIndex_ = 0;
+    std::uint64_t diagNowMs() const;
+    void diagAdd(std::uint32_t type, std::int64_t a = 0, std::int64_t b = 0);
+    void diagAnomaly(std::uint32_t reason);
+    void diagFinalizeLocked(std::uint64_t now);
+    void diagBeginSegmentLocked();
+    void diagCloseSegmentLocked(std::uint32_t flags);
+    static std::wstring diagSegmentJson(const pfvr::FrcSegmentV1 &segment);
+    static std::wstring diagRecordJson(const DiagRecord &record);
+    mutable std::mutex diagLock_;
+    static constexpr std::size_t diagRingCapacity = 4096;
+    DiagEvent diagRing_[diagRingCapacity];
+    std::uint32_t diagHead_ = 0, diagCount_ = 0;
+    std::vector<pfvr::FrcSegmentV1> diagSegments_;
+    pfvr::FrcSegmentV1 diagCurrent_{};
+    bool diagSegmentOpen_ = false;
+    std::vector<DiagRecord> diagRecords_;
+    bool diagCapture_ = false;
+    std::uint64_t diagCaptureStart_ = 0, diagCaptureEnd_ = 0;
+    std::uint32_t diagCaptureReason_ = 0;
+    std::size_t diagCaptureIndex_ = 0;
+    pfvr::FrcSegmentV1 diagCaptureSegment_{};
+    std::vector<DiagEvent> diagCaptureEvents_;
     std::uint64_t milestone_ = 120;
 };
 
@@ -1656,6 +1735,11 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         AddRef();
         return S_OK;
     }
+    if (iid == pfvr::frcDiagId) {
+        *out = static_cast<pfvr::IFrcDiag *>(this);
+        AddRef();
+        return S_OK;
+    }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
 #ifdef PF_RENDERER_MODE
@@ -1674,6 +1758,257 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
 #endif
     *out = static_cast<IBaseFilter *>(this);
     AddRef();
+    return S_OK;
+}
+
+std::uint64_t Filter::diagNowMs() const {
+    LARGE_INTEGER counter{}, frequency{};
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart
+               ? static_cast<std::uint64_t>(counter.QuadPart * 1000 / frequency.QuadPart)
+               : 0;
+}
+
+void Filter::diagFinalizeLocked(std::uint64_t) {
+    if (!diagCapture_)
+        return;
+    if (diagCaptureIndex_ < diagRecords_.size()) {
+        diagRecords_[diagCaptureIndex_].t1 = diagCaptureEnd_;
+        diagRecords_[diagCaptureIndex_].events = diagCaptureEvents_;
+    }
+    diagCapture_ = false;
+}
+
+void Filter::diagAdd(std::uint32_t type, std::int64_t a, std::int64_t b) {
+    const std::uint64_t now = diagNowMs();
+    std::lock_guard<std::mutex> lock(diagLock_);
+    DiagEvent event{now, type, a, b};
+    diagRing_[diagHead_] = event;
+    diagHead_ = (diagHead_ + 1) % diagRingCapacity;
+    if (diagCount_ < diagRingCapacity)
+        ++diagCount_;
+    if (diagCapture_) {
+        if (now <= diagCaptureEnd_) {
+            diagCaptureEvents_.push_back(event);
+            if (diagCaptureIndex_ < diagRecords_.size())
+                diagRecords_[diagCaptureIndex_].events.push_back(event);
+        } else {
+            diagFinalizeLocked(now);
+        }
+    }
+}
+
+void Filter::diagAnomaly(std::uint32_t reason) {
+    const std::uint64_t now = diagNowMs();
+    std::lock_guard<std::mutex> lock(diagLock_);
+    if (diagCapture_) {
+        if (now + 5000 > diagCaptureEnd_)
+            diagCaptureEnd_ = now + 5000;
+        if (diagCaptureIndex_ < diagRecords_.size())
+            diagRecords_[diagCaptureIndex_].t1 = diagCaptureEnd_;
+        return;
+    }
+    diagCapture_ = true;
+    diagCaptureStart_ = now > 5000 ? now - 5000 : 0;
+    diagCaptureEnd_ = now + 5000;
+    diagCaptureReason_ = reason;
+    diagCaptureSegment_ = diagCurrent_;
+    diagCaptureEvents_.clear();
+    for (std::uint32_t i = 0; i < diagCount_; ++i) {
+        const std::uint32_t index =
+            (diagHead_ + diagRingCapacity - diagCount_ + i) % diagRingCapacity;
+        const DiagEvent &event = diagRing_[index];
+        if (event.qpcMs >= diagCaptureStart_ && event.qpcMs <= now)
+            diagCaptureEvents_.push_back(event);
+    }
+    DiagRecord record{};
+    record.reason = diagCaptureReason_;
+    record.t0 = diagCaptureStart_;
+    record.t1 = diagCaptureEnd_;
+    record.segment = diagCaptureSegment_;
+    record.events = diagCaptureEvents_;
+    diagRecords_.push_back(std::move(record));
+    if (diagRecords_.size() > 8) {
+        diagRecords_.erase(diagRecords_.begin());
+    }
+    diagCaptureIndex_ = diagRecords_.size() - 1;
+}
+
+void Filter::diagBeginSegmentLocked() {
+    diagCurrent_ = {};
+    diagCurrent_.size = sizeof(pfvr::FrcSegmentV1);
+    diagCurrent_.version = 1;
+    diagCurrent_.startQpcMs = diagNowMs();
+    diagCurrent_.segmentStart100ns = baseKnown_ ? baseTime_ : 0;
+    diagCurrent_.rate = 1.0;
+    diagCurrent_.path = format_.bytesPerSample > 1 ? pfvr::frcPathTenBitPassthrough
+                        : (enabled_ ? pfvr::frcPathInterpolated : pfvr::frcPathPassthrough);
+    diagCurrent_.bits = static_cast<std::uint32_t>(format_.bits);
+    diagSegmentOpen_ = true;
+}
+
+void Filter::diagCloseSegmentLocked(std::uint32_t flags) {
+    if (!diagSegmentOpen_)
+        return;
+    diagCurrent_.endQpcMs = diagNowMs();
+    diagCurrent_.flags = flags;
+    diagSegments_.push_back(diagCurrent_);
+    if (diagSegments_.size() > 64)
+        diagSegments_.erase(diagSegments_.begin());
+    diagSegmentOpen_ = false;
+}
+
+std::wstring Filter::diagSegmentJson(const pfvr::FrcSegmentV1 &segment) {
+    wchar_t buffer[512]{};
+    swprintf_s(buffer,
+               L"{\"start_ms\":%llu,\"end_ms\":%llu,\"segment_start_100ns\":%lld,"
+               L"\"rate\":%.3f,\"in\":%llu,\"out\":%llu,\"rejected\":%llu,\"failed\":%llu,"
+               L"\"cancelled\":%llu,\"late_max_us\":%lld,\"path\":%u,\"bits\":%u,\"flags\":%u}",
+               static_cast<unsigned long long>(segment.startQpcMs),
+               static_cast<unsigned long long>(segment.endQpcMs),
+               static_cast<long long>(segment.segmentStart100ns), segment.rate,
+               static_cast<unsigned long long>(segment.framesIn),
+               static_cast<unsigned long long>(segment.framesOut),
+               static_cast<unsigned long long>(segment.rejected),
+               static_cast<unsigned long long>(segment.failed),
+               static_cast<unsigned long long>(segment.cancelled),
+               static_cast<long long>(segment.lateMaxUs), segment.path, segment.bits,
+               segment.flags);
+    return buffer;
+}
+
+std::wstring Filter::diagRecordJson(const DiagRecord &record) {
+    std::wstring text = L"{\"reason\":" + std::to_wstring(record.reason) + L",\"t0_ms\":" +
+                        std::to_wstring(record.t0) + L",\"t1_ms\":" + std::to_wstring(record.t1) +
+                        L",\"segment\":" + diagSegmentJson(record.segment) + L",\"events\":[";
+    bool first = true;
+    for (const DiagEvent &event : record.events) {
+        if (!first)
+            text += L",";
+        first = false;
+        text += L"[" + std::to_wstring(event.qpcMs) + L"," + std::to_wstring(event.type) + L"," +
+                std::to_wstring(event.a) + L"," + std::to_wstring(event.b) + L"]";
+    }
+    text += L"]}";
+    return text;
+}
+
+HRESULT Filter::GetTimeline(pfvr::FrcSegmentV1 *segments, std::uint32_t capacity,
+                            std::uint32_t *count, std::uint32_t *total) {
+    std::lock_guard<std::mutex> lock(diagLock_);
+    const std::uint32_t available = static_cast<std::uint32_t>(
+        diagSegments_.size() + (diagSegmentOpen_ ? 1 : 0));
+    if (total)
+        *total = available;
+    const std::uint32_t copy = segments ? std::min(capacity, available) : 0;
+    for (std::uint32_t i = 0; i < copy; ++i) {
+        segments[i] = i < diagSegments_.size() ? diagSegments_[i] : diagCurrent_;
+        segments[i].size = sizeof(pfvr::FrcSegmentV1);
+        segments[i].version = 1;
+    }
+    if (count)
+        *count = copy;
+    return S_OK;
+}
+
+HRESULT Filter::GetTimelineText(std::uint32_t format, wchar_t *buffer, std::uint32_t chars,
+                                std::uint32_t *required) {
+    std::vector<pfvr::FrcSegmentV1> segments;
+    {
+        std::lock_guard<std::mutex> lock(diagLock_);
+        segments = diagSegments_;
+        if (diagSegmentOpen_)
+            segments.push_back(diagCurrent_);
+    }
+    std::wstring text;
+    if (format == 1) {
+        text = L"start_ms,end_ms,segment_start_100ns,rate,in,out,rejected,failed,cancelled,"
+               L"late_max_us,path,bits,flags\n";
+        for (const auto &segment : segments) {
+            wchar_t line[256]{};
+            swprintf_s(line, L"%llu,%llu,%lld,%.3f,%llu,%llu,%llu,%llu,%llu,%lld,%u,%u,%u\n",
+                       static_cast<unsigned long long>(segment.startQpcMs),
+                       static_cast<unsigned long long>(segment.endQpcMs),
+                       static_cast<long long>(segment.segmentStart100ns), segment.rate,
+                       static_cast<unsigned long long>(segment.framesIn),
+                       static_cast<unsigned long long>(segment.framesOut),
+                       static_cast<unsigned long long>(segment.rejected),
+                       static_cast<unsigned long long>(segment.failed),
+                       static_cast<unsigned long long>(segment.cancelled),
+                       static_cast<long long>(segment.lateMaxUs), segment.path, segment.bits,
+                       segment.flags);
+            text += line;
+        }
+    } else {
+        text = L"{\"version\":1,\"segments\":[";
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            if (i)
+                text += L",";
+            text += diagSegmentJson(segments[i]);
+        }
+        text += L"]}";
+    }
+    const std::uint32_t needed = static_cast<std::uint32_t>(text.size() + 1);
+    if (required)
+        *required = needed;
+    if (!buffer)
+        return S_OK;
+    if (chars < needed)
+        return E_OUTOFMEMORY;
+    std::memcpy(buffer, text.c_str(), needed * sizeof(wchar_t));
+    return S_OK;
+}
+
+HRESULT Filter::GetRecordCount(std::uint32_t *count) {
+    if (!count)
+        return E_POINTER;
+    const std::uint64_t now = diagNowMs();
+    std::lock_guard<std::mutex> lock(diagLock_);
+    if (diagCapture_ && now > diagCaptureEnd_)
+        diagFinalizeLocked(now);
+    *count = static_cast<std::uint32_t>(diagRecords_.size());
+    return S_OK;
+}
+
+HRESULT Filter::GetRecordText(std::uint32_t index, std::uint32_t format, wchar_t *buffer,
+                              std::uint32_t chars, std::uint32_t *required) {
+    std::wstring text;
+    {
+        const std::uint64_t now = diagNowMs();
+        std::lock_guard<std::mutex> lock(diagLock_);
+        if (diagCapture_ && now > diagCaptureEnd_)
+            diagFinalizeLocked(now);
+        if (index >= diagRecords_.size())
+            return E_INVALIDARG;
+        const DiagRecord &record = diagRecords_[index];
+        if (format == 1) {
+            text = L"reason,event_ms,type,a,b\n";
+            for (const DiagEvent &event : record.events) {
+                wchar_t line[128]{};
+                swprintf_s(line, L"%u,%llu,%u,%lld,%lld\n", record.reason,
+                           static_cast<unsigned long long>(event.qpcMs), event.type,
+                           static_cast<long long>(event.a), static_cast<long long>(event.b));
+                text += line;
+            }
+        } else {
+            text = diagRecordJson(record);
+        }
+    }
+    const std::uint32_t needed = static_cast<std::uint32_t>(text.size() + 1);
+    if (required)
+        *required = needed;
+    if (!buffer)
+        return S_OK;
+    if (chars < needed)
+        return E_OUTOFMEMORY;
+    std::memcpy(buffer, text.c_str(), needed * sizeof(wchar_t));
+    return S_OK;
+}
+
+HRESULT Filter::MarkNow() {
+    diagAdd(diagMark);
+    diagAnomaly(diagMark);
     return S_OK;
 }
 
@@ -2055,6 +2390,15 @@ void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
                    !lateMaxUs_.compare_exchange_weak(previous, lateUs)) {
             }
             ++lateSamples_;
+            if (lateUs > 50000) {
+                diagAdd(diagLate, lateUs / 1000);
+                diagAnomaly(diagLate);
+            }
+            {
+                std::lock_guard<std::mutex> lock(diagLock_);
+                if (diagSegmentOpen_ && lateUs > diagCurrent_.lateMaxUs)
+                    diagCurrent_.lateMaxUs = lateUs;
+            }
         }
     };
     for (;;) {
@@ -2332,6 +2676,12 @@ HRESULT Filter::onSample(IMediaSample *sample) {
     ensureDestination();
 #endif
     ++framesIn_;
+    {
+        std::lock_guard<std::mutex> lock(diagLock_);
+        if (!diagSegmentOpen_)
+            diagBeginSegmentLocked();
+        ++diagCurrent_.framesIn;
+    }
     if (passthroughSegment_) {
         const SinkResult result = output_->forward(sample, gen);
         count(result);
@@ -2464,6 +2814,12 @@ HRESULT Filter::onSample(IMediaSample *sample) {
 
 HRESULT Filter::onEndOfStream() {
     trace().add(traceEndOfStream, traceId_);
+    diagAdd(diagEndOfStream);
+    {
+        std::lock_guard<std::mutex> lock(diagLock_);
+        diagCloseSegmentLocked(4);
+        diagFinalizeLocked(diagNowMs());
+    }
     const std::uint64_t gen = generation_.load();
     const REFERENCE_TIME span = duration();
     std::vector<std::pair<REFERENCE_TIME, Frame>> outputs;
@@ -2496,7 +2852,12 @@ HRESULT Filter::onEndOfStream() {
 
 void Filter::onFlush(bool begin) {
     trace().add(begin ? traceBeginFlush : traceEndFlush, traceId_);
+    diagAdd(begin ? diagFlushBegin : diagFlushEnd);
     if (begin) {
+        {
+            std::lock_guard<std::mutex> lock(diagLock_);
+            diagCloseSegmentLocked(2);
+        }
         // Close the entry gate, cancel the old generation and wake anything
         // waiting in pace, then unblock the downstream sink before draining.
         flushing_ = true;
@@ -2531,6 +2892,12 @@ void Filter::onFlush(bool begin) {
 void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) {
     trace().add(traceSegment, traceId_, start, stop, static_cast<long long>(rate * 1000.0));
     {
+        std::lock_guard<std::mutex> lock(diagLock_);
+        diagCloseSegmentLocked(2);
+    }
+    diagAdd(diagSegmentBegin, static_cast<std::int64_t>(start),
+            static_cast<std::int64_t>(rate * 1000.0));
+    {
         wchar_t line[128]{};
         StringCchPrintfW(line, 128, L"segment: start=%lld stop=%lld",
                          static_cast<long long>(start), static_cast<long long>(stop));
@@ -2553,6 +2920,12 @@ void Filter::onNewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate
 
 HRESULT Filter::Stop() {
     trace().add(traceStop, traceId_);
+    diagAdd(diagStop);
+    {
+        std::lock_guard<std::mutex> lock(diagLock_);
+        diagCloseSegmentLocked(8);
+        diagFinalizeLocked(diagNowMs());
+    }
     flushing_ = true;
     ++generation_;
     SetEvent(wake_);

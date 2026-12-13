@@ -66,3 +66,19 @@ OSD-01 只提供数据；不改变渲染、不引入图形依赖。
   - 同进程内 `请求坐标 == GetWindowRect`，说明放置没有发生 DPI 缩放漂移；外部 PowerShell 查询会受 DPI 虚拟化影响，不能用于像素级验证。
 - **字幕避让**：默认左上角，与常见底部居中字幕不重叠；显式字幕区域避让尚未实现。
 - **未完成**：浮层截图/视觉验收（当前会话抓屏挂起）、字幕样式/位置可配置、跨显示器切换。
+
+## 6. OSD-03 数据层（已完成）
+
+- **接口** `IFrcDiag`（IID `7c93a2d5-…`）：
+  - `GetTimeline(FrcSegmentV1*, capacity, &count, &total)`：每段起止 QPC(ms)、`NewSegment.start`、rate、in/out/rejected/failed/cancelled、`late_max_us`、路径/位深/flags；
+  - `GetTimelineText(format, buffer, chars, &required)`：`0=JSON`、`1=CSV`，`buffer=nullptr` 只查询长度；
+  - `GetRecordCount` / `GetRecordText`：异常或手动标记的环形记录（±5 s 窗口、最多 8 条），JSON/CSV 文本；
+  - `MarkNow()`：立即落下一条手动记录，后续事件继续追加到该记录。
+- **触发**：拒收、交付失败、`late > 50 ms` 自动触发；flush/NewSegment/EOS/Stop 记录分段边界；环形事件 4096 条。写入接口只返回文本，**不包含路径、片名或影音内容**。
+- **预览导出**：`pf-preview ... --diag-export <前缀>` 在播放结束后写 `<前缀>-timeline.json/csv` 与 `<前缀>-record0.json/csv`，并在第 2 秒调用一次 `MarkNow` 供样例生成。
+- **实测样例**（4 s 播放）：
+  - `timeline.json`：`{"version":1,"segments":[{"start_ms":4858052944,...,"in":122,"out":301,"late_max_us":6000,"path":2,"bits":8}]}`；
+  - `record0.json`：`reason=9`（手动标记），`t0/t1` 相差 10000 ms，事件含分段开始与 mark；
+  - 隐私扫描：四个文件中没有 `syncflash`、`.mp4`、反斜杠路径或 `PotPlayer`。
+- **测试**：`diagnosticsApi` 覆盖 flush 后新段、时间线 JSON/CSV、`MarkNow` 立即计数与记录 JSON；全套 9/9。
+- **未完成**：属性页/浮层里的“分段拖动时间线”可视页面、异常前后 5 s 的 UI 浏览、以及“用一次记录生成可重复的同图回归样例”的自动生成。
