@@ -39,6 +39,17 @@ target_compile_definitions(pf-preview PRIVATE NOMINMAX UNICODE _UNICODE)
 target_compile_features(pf-preview PRIVATE cxx_std_20)
 target_link_libraries(pf-preview PRIVATE polaris ole32 oleaut32 uuid strmiids user32 gdi32)
 
+# Standalone CP-03 panel: instance discovery and preset import/export.
+add_executable(pf-panel ${CMAKE_SOURCE_DIR}/tools/panel.cpp)
+target_include_directories(pf-panel PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/renderer)
+target_compile_definitions(pf-panel PRIVATE NOMINMAX UNICODE _UNICODE)
+target_compile_features(pf-panel PRIVATE cxx_std_20)
+if(BUILD_TESTING)
+  add_test(NAME panel-selftest COMMAND pf-panel --selftest)
+endif()
+
 if(BUILD_TESTING)
   add_executable(pf-frc-check ${CMAKE_SOURCE_DIR}/tests/filter_graph.cpp)
   target_link_libraries(pf-frc-check PRIVATE pf-frc-core)

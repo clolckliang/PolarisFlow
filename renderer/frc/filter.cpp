@@ -7,6 +7,7 @@
 #include "frc/osd_thread.hpp"
 #include "frc/page_draft.hpp"
 #include "frc/instance_registry.hpp"
+#include "frc/saved_config.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -33,74 +34,9 @@
 namespace {
 using namespace polaris;
 
-// CP-01 persistence: one small file replaced atomically via MoveFileEx.
-// Tests override the path with POLARISFLOW_CONFIG_PATH.
-constexpr std::uint32_t savedConfigMagic = 0x50464331; // PFC1
-struct SavedConfig {
-    std::uint32_t magic = savedConfigMagic;
-    std::uint32_t version = 1;
-    std::uint32_t revision = 1;
-    std::uint32_t enabled = 0;
-    std::uint32_t mode = 0;
-    std::uint32_t radius = 6;
-    std::uint32_t gpu = 1;
-};
-
-std::wstring savedConfigPath() {
-    if (const wchar_t *overridePath = _wgetenv(L"POLARISFLOW_CONFIG_PATH");
-        overridePath && *overridePath)
-        return overridePath;
-    wchar_t base[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) > 1)
-        return std::wstring(base) + L"\\PolarisFlow\\config.bin";
-    wchar_t temp[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, temp);
-    return std::wstring(temp) + L"PolarisFlow\\config.bin";
-}
-
-bool loadSavedConfig(SavedConfig &out) {
-    SavedConfig value{};
-    const std::wstring path = savedConfigPath();
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-    DWORD read = 0;
-    const BOOL ok = ReadFile(file, &value, sizeof(value), &read, nullptr);
-    CloseHandle(file);
-    if (!ok || read != sizeof(value) || value.magic != savedConfigMagic || value.version != 1 ||
-        value.enabled > 1 || value.mode > 1 || value.radius < 1 || value.radius > 8 ||
-        value.gpu > 1 || value.revision == 0)
-        return false;
-    out = value;
-    return true;
-}
-
-bool storeSavedConfig(const SavedConfig &value) {
-    const std::wstring path = savedConfigPath();
-    const std::size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos)
-        CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
-    const std::wstring temporary = path + L".tmp";
-    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-    DWORD written = 0;
-    const BOOL wrote = WriteFile(file, &value, sizeof(value), &written, nullptr);
-    FlushFileBuffers(file);
-    CloseHandle(file);
-    if (!wrote || written != sizeof(value)) {
-        DeleteFileW(temporary.c_str());
-        return false;
-    }
-    if (!MoveFileExW(temporary.c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temporary.c_str());
-        return false;
-    }
-    return true;
-}
+using pfvr::SavedConfig;
+using pfvr::loadSavedConfig;
+using pfvr::storeSavedConfig;
 
 enum class SinkResult { Delivered, Rejected, Failed, Cancelled };
 

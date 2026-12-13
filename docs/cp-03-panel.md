@@ -28,7 +28,32 @@
 
 ## 尚未完成
 
-1. `pf-panel` 独立进程（枚举实例、选择、只读状态展示）；
+1. 交互式面板窗口（当前为命令行最小工具）；
 2. 本地通道握手（命名管道/共享内存）与断开后撤销未提交预览；
-3. 预设导入导出（版本化、原子写、损坏回退最近有效值）；
-4. 面板中的算法对照与故障恢复。
+3. 面板中的算法对照与故障恢复。
+
+## `pf-panel` 最小工具
+
+```
+pf-panel --list                 # PID / instanceId / revision / 存活
+pf-panel --prune                # 清理已退出实例的握手文件
+pf-panel --export <preset>      # 把当前保存配置导出为预设
+pf-panel --import <preset>      # 校验并原子写入保存配置
+pf-panel --selftest             # 自检（CTest: panel-selftest）
+```
+
+### 预设格式
+
+- `PresetFile`：magic `PFP1`、version 1、内嵌 `SavedConfig`（`PFC1`）；
+- 导出读取当前 `config.bin` 后原子写入目标路径；
+- 导入先完整校验 magic/version/字段范围，全部通过才通过临时文件原子替换 `config.bin`；损坏预设返回失败且**不修改**现有保存配置；
+- 预设与保存配置都不含路径、片名或媒体数据。
+
+### 自检覆盖
+
+- 死 PID 实例列出 → prune 删除；活 PID 保留；
+- 保存配置写入/读取一致 → 导出预设 → 删除保存文件 → 预设读回一致 → 导入后保存配置一致；
+- 写入 8 字节损坏预设 → 导入失败且保存配置仍为原值；
+- 目录与文件清理后输出 `panel selftest PASS`。
+
+CTest 现有 10 项（新增 `panel-selftest`）。
