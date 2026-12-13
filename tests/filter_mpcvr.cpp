@@ -207,8 +207,30 @@ int main() {
     std::fprintf(stderr, "trace: com\n");
     std::fflush(stderr);
 
+    // The renderer wrapper replaces the MPC-VR file, so ask the real renderer
+    // first; fall back to the class registration when no path is configured.
     IBaseFilter *renderer = nullptr;
-    if (FAILED(CoCreateInstance(mpcvrId, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter,
+    wchar_t innerPath[MAX_PATH]{};
+    DWORD innerBytes = sizeof(innerPath);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\PolarisFlow", L"InnerMpcvr", RRF_RT_REG_SZ,
+                     nullptr, innerPath, &innerBytes) == ERROR_SUCCESS) {
+        HMODULE module = LoadLibraryW(innerPath);
+        if (module) {
+            using GetClassObject = HRESULT(STDAPICALLTYPE *)(REFCLSID, REFIID, void **);
+            const auto getClassObject =
+                reinterpret_cast<GetClassObject>(GetProcAddress(module, "DllGetClassObject"));
+            IClassFactory *factory = nullptr;
+            if (getClassObject && SUCCEEDED(getClassObject(mpcvrId, IID_IClassFactory,
+                                                           reinterpret_cast<void **>(&factory))) &&
+                factory) {
+                factory->CreateInstance(nullptr, IID_IBaseFilter,
+                                        reinterpret_cast<void **>(&renderer));
+                factory->Release();
+            }
+        }
+    }
+    if (!renderer &&
+        FAILED(CoCreateInstance(mpcvrId, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter,
                                 reinterpret_cast<void **>(&renderer)))) {
         std::puts("skip: MPC Video Renderer is not registered");
         CoUninitialize();

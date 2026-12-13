@@ -327,7 +327,7 @@ class PinBase : public IPin {
         : owner_(owner), dir_(dir), name_(name) {
         ++live;
     }
-    ~PinBase() {
+        virtual ~PinBase() {
         freeType();
         --live;
     }
@@ -404,12 +404,21 @@ class InputPin final : public PinBase, public IMemInputPin {
     }
     HRESULT STDMETHODCALLTYPE connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) override;
     HRESULT STDMETHODCALLTYPE EndOfStream() override;
-    HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator **out) override {
-        if (out)
-            *out = nullptr;
-        return E_NOTIMPL;
-    }
-    HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator *, BOOL) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator **out) override;
+        HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator *allocator, BOOL) override {
+            if (allocator) {
+                allocator->AddRef();
+                if (allocator_)
+                    allocator_->Release();
+                allocator_ = allocator;
+            }
+            return S_OK;
+        }
+        ~InputPin() {
+            if (allocator_)
+                allocator_->Release();
+        }
+        IMemAllocator *allocator_ = nullptr;
     HRESULT STDMETHODCALLTYPE GetAllocatorRequirements(ALLOCATOR_PROPERTIES *) override {
         return E_NOTIMPL;
     }
@@ -555,6 +564,7 @@ class Filter final : public IBaseFilter {
         const AM_MEDIA_TYPE *type = output_ ? output_->mediaType() : nullptr;
         return type ? type : (input_ ? input_->mediaType() : nullptr);
     }
+    const AM_MEDIA_TYPE *accepted() const { return accepted_; }
 
   private:
     REFERENCE_TIME duration() const {
@@ -579,6 +589,7 @@ class Filter final : public IBaseFilter {
     IBaseFilter *inner_ = nullptr;
     IPin *innerIn_ = nullptr;
     bool wiring_ = false;
+    HMODULE innerModule_ = nullptr;
 #endif
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
@@ -784,6 +795,42 @@ HRESULT InputPin::Receive(IMediaSample *sample) {
     if (!connected())
         return VFW_E_NOT_CONNECTED;
     return owner_->onSample(sample);
+}
+
+HRESULT InputPin::GetAllocator(IMemAllocator **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (allocator_) {
+        allocator_->AddRef();
+        *out = allocator_;
+        return S_OK;
+    }
+    const AM_MEDIA_TYPE *type = owner()->accepted();
+    if (!type)
+        return VFW_E_NOT_CONNECTED;
+    Format format;
+    Rate source;
+    if (!parseFormat(type, format, source))
+        return VFW_E_TYPE_NOT_ACCEPTED;
+    IMemAllocator *allocator = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IMemAllocator, reinterpret_cast<void **>(&allocator));
+    if (FAILED(hr))
+        return hr;
+    ALLOCATOR_PROPERTIES props{2, long(format.buffer()), 1, 0};
+    ALLOCATOR_PROPERTIES actual{};
+    hr = allocator->SetProperties(&props, &actual);
+    if (SUCCEEDED(hr))
+        hr = allocator->Commit();
+    if (FAILED(hr)) {
+        allocator->Release();
+        return hr;
+    }
+    allocator_ = allocator;
+    allocator_->AddRef();
+    *out = allocator;
+    return S_OK;
 }
 
 HRESULT InputPin::EndOfStream() {
@@ -994,6 +1041,8 @@ Filter::~Filter() {
         innerIn_->Release();
     if (inner_)
         inner_->Release();
+    if (innerModule_)
+        FreeLibrary(innerModule_);
 #endif
     input_->Release();
     output_->Release();
@@ -1229,7 +1278,20 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
     }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
+#ifdef PF_RENDERER_MODE
+    {
+        // PotPlayer asks MPC-VR for its own interfaces; let it reach the real
+        // renderer for anything we do not implement ourselves.
+        if (iid != IID_IUnknown && SUCCEEDED(ensureInner())) {
+            const HRESULT delegated = inner_->QueryInterface(iid, out);
+            if (SUCCEEDED(delegated))
+                return delegated;
+        }
         return E_NOINTERFACE;
+    }
+#else
+        return E_NOINTERFACE;
+#endif
     *out = static_cast<IBaseFilter *>(this);
     AddRef();
     return S_OK;
@@ -1294,18 +1356,40 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
 HRESULT Filter::ensureInner() {
     if (inner_)
         return S_OK;
-    const auto create = [&](REFCLSID classId) {
-        return CoCreateInstance(classId, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter,
-                                reinterpret_cast<void **>(&inner_));
-    };
-    HRESULT hr = create(pfvr::backendId);
-    if (hr == REGDB_E_CLASSNOTREG)
-        hr = create(pfvr::stockId);
-    if (FAILED(hr)) {
-        inner_ = nullptr;
-        noteEvent(L"renderer: MPC Video Renderer is not registered");
-        return hr;
+    // When this DLL is registered under the MPC-VR class id, CoCreateInstance
+    // would recreate ourselves; load the real renderer straight from its DLL.
+    wchar_t path[MAX_PATH]{};
+    DWORD bytes = sizeof(path);
+    const wchar_t *override = _wgetenv(L"POLARISFLOW_MPCVR_DLL");
+    if (override && *override) {
+        wcscpy_s(path, override);
+    } else if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\PolarisFlow", L"InnerMpcvr",
+                            RRF_RT_REG_SZ, nullptr, path, &bytes) != ERROR_SUCCESS) {
+        wcscpy_s(path, L"C:\\Program Files\\Pure Codec\\x64\\MPCVR\\MpcVideoRenderer64.ax");
     }
+    HMODULE module = LoadLibraryW(path);
+    if (!module) {
+        noteEvent(L"renderer: cannot load the MPC Video Renderer DLL");
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    using GetClassObject = HRESULT(STDAPICALLTYPE *)(REFCLSID, REFIID, void **);
+    const auto getClassObject =
+        reinterpret_cast<GetClassObject>(GetProcAddress(module, "DllGetClassObject"));
+    HRESULT hr = getClassObject ? S_OK : E_FAIL;
+    IClassFactory *factory = nullptr;
+    if (SUCCEEDED(hr))
+        hr = getClassObject(pfvr::stockId, IID_IClassFactory, reinterpret_cast<void **>(&factory));
+    if (SUCCEEDED(hr) && factory) {
+        hr = factory->CreateInstance(nullptr, IID_IBaseFilter, reinterpret_cast<void **>(&inner_));
+        factory->Release();
+    }
+    if (FAILED(hr) || !inner_) {
+        inner_ = nullptr;
+        FreeLibrary(module);
+        noteEvent(L"renderer: MPC Video Renderer could not be created");
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    innerModule_ = module;
     noteEvent(L"renderer: MPC Video Renderer created");
     return S_OK;
 }

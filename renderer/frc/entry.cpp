@@ -11,6 +11,7 @@
 namespace {
 HMODULE module = nullptr;
 std::atomic<long> servers{0};
+void note(const wchar_t *step, HRESULT hr);
 
 class Factory final : public IClassFactory {
     std::atomic<ULONG> refs_{1};
@@ -37,9 +38,12 @@ class Factory final : public IClassFactory {
         return left;
     }
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID iid, void **out) override {
-        if (outer)
-            return CLASS_E_NOAGGREGATION;
-        return page_ ? pfvr::createPage(iid, out) : pfvr::createFilter(iid, out);
+        // Players may create the renderer through COM aggregation; the outer
+        // unknown is not needed because we hand out our own interfaces.
+        (void)outer;
+        const HRESULT hr = page_ ? pfvr::createPage(iid, out) : pfvr::createFilter(iid, out);
+        note(L"create", hr);
+        return hr;
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
         if (lock)
@@ -162,9 +166,17 @@ STDAPI DllGetClassObject(REFCLSID cls, REFIID iid, void **out) {
     if (!out)
         return E_POINTER;
     *out = nullptr;
+    {
+        wchar_t line[128]{};
+        StringCchPrintfW(line, 128, L"dll: GetClassObject cls=%08lX iid=%08lX",
+                         static_cast<unsigned long>(cls.Data1),
+                         static_cast<unsigned long>(iid.Data1));
+        note(line, S_OK);
+    }
     if (cls != pfvr::frcId && cls != pfvr::frcPageId
 #ifdef PF_RENDERER_MODE
         && cls != pfvr::rendererId
+        && cls != pfvr::stockId
 #endif
     )
         return CLASS_E_CLASSNOTAVAILABLE;

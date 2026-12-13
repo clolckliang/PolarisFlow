@@ -85,10 +85,35 @@ $env:POLARISFLOW_FRC = '1'
 
 每次建图还会在 `%TEMP%\PolarisFlowFRC-play.log` 写一行 `start: interpolation=… backend=… rate=… size=… stride=…`，直接回答「这轮播放开没开插帧、用的哪个后端、协商到的步长」。
 
-## 8. 已知限制
+## 8. 渲染器包装模式（PotPlayer 实播推荐）
+
+PotPlayer 的「全局滤镜优先权」只会把解码器接到外部滤镜的输入，不会再把它的输出接到渲染器，所以纯变换滤镜在 PotPlayer 里无法插帧。渲染器包装模式绕开这一点：把 `PolarisFlowRenderer.ax` 顶替 Pure Codec 的 `MpcVideoRenderer64.ax`，PotPlayer 仍按「MPC 视频渲染器」加载，实际拿到的是我们的渲染器——它只有一个 NV12 输入引脚，内部从备份出的 `MpcVideoRenderer64.stock.ax` 加载真 MPCVR 负责显示。
+
+```powershell
+.\tools\install_renderer.ps1              # 管理员；备份原版并替换，写入内部内核路径
+.\tools\play_with_frc.ps1 -File "..."     # 带 POLARISFLOW_FRC=1 启动
+.\tools\install_renderer.ps1 -Uninstall   # 还原原版 MPCVR
+```
+
+验证：`%TEMP%\PolarisFlowFRC-play.log` 出现
+
+```
+renderer: inner connect hr=0x00000000
+progress: in=49 out=121 dropped=0 interpolation=on
+```
+
+`out/in ≈ 2.5` 即 24→60 已生效；不设置 `POLARISFLOW_FRC` 时是透传（`out=in`）。
+
+注意：
+
+- 替换的是 Pure Codec 的 MPCVR 文件，**所有**使用该文件的播放器都会经过包装器；`-Uninstall` 可完全还原。
+- PotPlayer 的「视频渲染器」下拉仍显示 MPC 视频渲染器，属性页由内部 MPCVR 提供；插帧状态看日志或 `IFrcStatus`。
+- 拖动进度条的起点偏移、10-bit 直通等限制与变换版相同。
+
+## 9. 已知限制
 
 - 只接受逐行 8-bit NV12 系统内存帧；P010、10-bit、HDR 会透传。
 - 源帧率按 `AvgTimePerFrame` 还原：23.976 与 29.97 分别输出 59.94，不会四舍五入成 24/30。
 - 输出时间戳从 0 起算，暂未加上 segment 起点偏移；正常从头播放可用，拖动后时间戳可能偏移，属于 M2 后续工作。
 - 滤镜不做缩放，4K 输出由 MPCVR 完成；原生 4K 插帧不在当前范围。
-- 真实播放器插入与实播记录仍待补；本页步骤基于滤镜的图级测试与接口验证，播放器菜单名称可能随版本略有差异。
+- 渲染器包装模式下已在 PotPlayer 实播验证（24→60、Vulkan、零丢帧）；把滤镜插到解码器与渲染器之间的做法在 PotPlayer 里不可用，仅保留给图级测试。
