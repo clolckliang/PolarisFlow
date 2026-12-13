@@ -32,7 +32,31 @@ int hierarchicalLimit() {
 #endif
     return std::min(64, std::max(1, value));
 }
+
+int hierarchicalScales() {
+    int value = 4;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_EXP_HIER_SCALES") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_EXP_HIER_SCALES"))
+        value = std::atoi(env);
+#endif
+    return value >= 4 ? 4 : 2;
+}
 } // namespace
+Frame reduceFrame(Size s, View input, Size half) {
+    Frame output(half.bytes(), 128);
+    for (int y = 0; y < half.height; ++y)
+        for (int x = 0; x < half.width; ++x) {
+            int k = std::min(2 * y, s.height - 2) * s.width + std::min(2 * x, s.width - 2);
+            output[std::size_t(y) * half.width + x] = Byte(
+                (input[k] + input[k + 1] + input[k + s.width] + input[k + s.width + 1] + 2) / 4);
+        }
+    return output;
+}
 int Size::pixels() const {
     if (width < 2 || height < 2 || width > 8192 || height > 8192 || width % 2 || height % 2)
         throw std::invalid_argument("NV12 needs even dimensions in [2,8192]");
@@ -66,6 +90,37 @@ Sample Cadence::next() {
     return slot;
 }
 
+bool Pair::estimateMulti(Search fine, int limit) {
+    const int maxScale = hierarchicalScales();
+    Size from = size_;
+    std::vector<Frame> reducedA, reducedB;
+    std::vector<Matcher::CoarseInput> inputs;
+    for (int scale : {2, 4}) {
+        if (scale > maxScale)
+            break;
+        if (limit <= 2 * scale || from.width < 16 || from.height < 16)
+            break;
+        Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
+        reducedA.push_back(reduceFrame(from, scale == 2 ? a_ : View(reducedA.back()), low));
+        reducedB.push_back(reduceFrame(from, scale == 2 ? b_ : View(reducedB.back()), low));
+        Search grid{std::min(4, (limit + scale - 1) / scale), 4, 2};
+        inputs.push_back({low, View(reducedA.back()), View(reducedB.back()), grid, scale});
+        from = low;
+    }
+    if (inputs.empty())
+        return false;
+    Fields fineFields;
+    std::vector<Fields> coarseFields;
+    if (!matcher_.estimateMulti(size_, a_, b_, fine, inputs, fineFields, coarseFields))
+        return false;
+    fields_ = std::move(fineFields);
+    coarse_.clear();
+    for (std::size_t i = 0; i < inputs.size() && i < coarseFields.size(); ++i)
+        coarse_.push_back(
+            {inputs[i].size, std::move(coarseFields[i]), inputs[i].scale, inputs[i].grid});
+    return true;
+}
+
 Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     : size_(s), a_(a), b_(b), matcher_(matcher), mode_(mode),
       grid_{radius, (mode == Mode::Dense || mode == Mode::Overlap) ? 4 : 8,
@@ -96,12 +151,20 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
     const bool pyramid = mode == Mode::Pyramid;
     const bool hierarchical = pyramid || (mode == Mode::Balanced && hierarchicalProbe());
     const int limit = pyramid ? grid_.radius : hierarchicalLimit();
-    if (hierarchical)
-        collectCoarse(limit);
-    fields_ = matcher.estimate(s, a, b, fine);
-    verify(s, fields_, fine);
-    if (hierarchical)
+    const bool multi = hierarchical && estimateMulti(fine, limit);
+    if (!multi) {
+        if (hierarchical)
+            collectCoarse(limit);
+        fields_ = matcher.estimate(s, a, b, fine);
+        verify(s, fields_, fine);
+        if (hierarchical)
+            mergeCoarse(limit);
+    } else {
+        verify(s, fields_, fine);
+        for (auto &level : coarse_)
+            verify(level.size, level.fields, level.grid);
         mergeCoarse(limit);
+    }
 }
 void Pair::verify(Size s, const Fields &fields, Search grid) {
     const int limit = grid.radius * grid.pel;
@@ -176,3 +239,4 @@ Frame Pair::render(double t) const {
     return out;
 }
 } // namespace polaris
+

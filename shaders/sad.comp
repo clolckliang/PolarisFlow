@@ -2,7 +2,7 @@
 // Both directions read the same packed luma pair. Each lane tries a different offset.
 layout(local_size_x=64) in;
 layout(set=0, binding=0, std430) buffer Storage { uint data[]; };
-layout(push_constant) uniform Params { int width, height, radius, stride, pel; };
+layout(push_constant) uniform Params { int width, height, radius, stride, pel; int frameBase, fieldBase; };
 shared int source[64];
 shared int tile[40*40]; // maximum 8 + 2*16, populated only over the valid search area
 shared uvec2 keys[64];
@@ -41,9 +41,9 @@ void main() {
     ivec2 lo=max(ivec2(-radius),-origin), hi=min(ivec2(radius),size-origin-extent);
     ivec2 span=hi-lo+1, dims=span+extent-1;
     ivec2 p=ivec2(lane%8,lane/8);
-    source[lane]=all(lessThan(p,extent)) ? pixel(direction*words(),origin+p) : 0;
+    source[lane]=all(lessThan(p,extent)) ? pixel(frameBase+direction*words(),origin+p) : 0;
     for(int i=lane;i<dims.x*dims.y;i+=64)
-        tile[i]=pixel((1-direction)*words(),origin+lo+ivec2(i%dims.x,i/dims.x));
+        tile[i]=pixel(frameBase+(1-direction)*words(),origin+lo+ivec2(i%dims.x,i/dims.x));
     barrier();
 
     uvec2 best=uvec2(0xffffffffu);
@@ -83,7 +83,7 @@ void main() {
     if(lane==0) {
         ivec2 v=vectorOf(keys[0]);
         int index=int((gl_WorkGroupID.z*gl_NumWorkGroups.y+gl_WorkGroupID.y)*gl_NumWorkGroups.x+gl_WorkGroupID.x);
-        int dst=2*words()+3*index;
+        int dst=fieldBase+3*index;
         data[dst]=uint(v.x);
         data[dst+1]=uint(v.y);
         data[dst+2]=keys[0].x;

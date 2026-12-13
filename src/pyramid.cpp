@@ -48,17 +48,6 @@ int mergePoints() {
 }
 
 // Each level is legal NV12. Only luma participates in the search.
-Frame reduce(Size s, View input, Size half) {
-    Frame output(half.bytes(), 128);
-    for (int y = 0; y < half.height; ++y)
-        for (int x = 0; x < half.width; ++x) {
-            int k = std::min(2 * y, s.height - 2) * s.width + std::min(2 * x, s.width - 2);
-            output[y * half.width + x] = Byte(
-                (input[k] + input[k + 1] + input[k + s.width] + input[k + s.width + 1] + 2) / 4);
-        }
-    return output;
-}
-
 // Check nearby coarse hypotheses against the *original* luma at the fine block.
 // Keep the finer solution on ties. Each hypothesis is an integer displacement here.
 void merge(Size s, View src, View dst, Field &fine, Size low, const Field &coarse, int scale,
@@ -117,14 +106,14 @@ void Pair::collectCoarse(int limitOverride) {
         if (limit <= 2 * scale || from.width < 16 || from.height < 16)
             break;
         Size low{(from.width + 3) / 4 * 2, (from.height + 3) / 4 * 2};
-        a = reduce(from, scale == 2 ? a_ : View(a), low);
-        b = reduce(from, scale == 2 ? b_ : View(b), low);
+        a = reduceFrame(from, scale == 2 ? a_ : View(a), low);
+        b = reduceFrame(from, scale == 2 ? b_ : View(b), low);
         Search grid{std::min(4, (limit + scale - 1) / scale), 4, 2};
         auto coarse = matcher_.estimate(low, a, b, grid);
         verify(low, coarse, grid);
         // Keep the coarse fields only: the reduced frames are no longer needed
         // and dropping them frees the buffers before the fine estimate.
-        coarse_.push_back({low, std::move(coarse), scale});
+        coarse_.push_back({low, std::move(coarse), scale, grid});
         from = low;
     }
 }

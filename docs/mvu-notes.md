@@ -231,3 +231,18 @@ merge 门限几乎不影响质量（粗层贡献本来就集中在高残差块�
 | E01 120/300/700 s | −0.007/+0.055/+0.030 | +0.003/+0.066/−0.009 | −0.011/+0.049/+0.034 | +0.010/+0.090/−0.027 |
 
 两个片源、六个片段合计：Y 平均约 +0.02 dB，方向不稳定；reach 加大也没有让真实素材出现合成样片那种 +0.05～0.15 的收益。**结论：overlap 窗默认关闭**，只作为实验开关保留；合成样片上的增益属于内容相关，不能外推。遮挡掩码同样保持关闭。
+
+### 7.8 单次提交多尺度（mvu-06 第一步）
+
+搜索着色器新增 `frameBase`/`fieldBase` 两个 push constant（单位：uint 字），所有帧读取与字段写入都按基址寻址；单层调用传 `frameBase=0, fieldBase=2*words`，行为与之前逐字节一致。
+
+`Matcher::estimateMulti` 允许后端一次算出细层与各粗层：`Pair` 负责降采样（`reduceFrame` 已抽成公共函数），`VulkanMatcher` 在一次 command buffer 内完成
+
+1. 一次 upload 拷贝（细层 + 各粗层帧，按 frame 布局留出字段间隙）；
+2. 依次 dispatch 细层与各粗层搜索（各自 base 偏移）；
+3. 把各层字段复制到 readback；
+4. 单次 submit + 单次 fence 等待，最后在 CPU 侧 merge 粗层候选。
+
+正确性：`--vulkan` 与 CPU 路径逐字节一致（仅 1/2 层、limit16、radius4：BBB 35.059 / bikes 27.112，与 §7.3 相同）。
+
+1080p 计时（组件埋点）：reduce 约 2 ms，Vulkan 提交 13–33 ms（首次含 workspace 分配），但 **CPU merge 约 280 ms**，`pair` p50 仍 315 ms。每层提交/fence 的开销已经消除，剩下的瓶颈是 merge 的逐块候选 SAD。下一步：把 merge 也写成 compute shader，接在同一 command buffer 里，只回读最终细层字段。

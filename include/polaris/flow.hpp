@@ -61,6 +61,18 @@ class Matcher {
   public:
     virtual ~Matcher() = default;
     virtual Fields estimate(Size, View, View, Search) = 0;
+    // Estimates the fine grid and the coarse levels in one submission when the
+    // backend supports it. The default falls back to separate estimates.
+    struct CoarseInput {
+        Size size;
+        View first, second;
+        Search grid;
+        int scale = 2;
+    };
+    virtual bool estimateMulti(Size, View, View, Search, std::span<const CoarseInput>, Fields &,
+                               std::vector<Fields> &) {
+        return false;
+    }
     Field match(Size s, View a, View b, int radius) { return estimate(s, a, b, {radius}).forward; }
 };
 class CpuMatcher final : public Matcher {
@@ -68,6 +80,7 @@ class CpuMatcher final : public Matcher {
     Fields estimate(Size, View, View, Search) override;
 };
 void validate(Size, View, View, Search);
+Frame reduceFrame(Size from, View input, Size half);
 
 // Holds borrowed input views. Keep both frames unchanged and the matcher alive.
 class Pair {
@@ -88,10 +101,12 @@ class Pair {
         Size size;
         Fields fields;
         int scale = 2;
+        Search grid{};
     };
     std::vector<Coarse> coarse_;
     void collectCoarse(int limit = 0);
     void mergeCoarse(int limit = 0);
+    bool estimateMulti(Search fine, int limit);
     void extendSearch(int limit = 0);
     static void verify(Size, const Fields &, Search);
     Frame synthesize(double phase) const;

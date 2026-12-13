@@ -11,8 +11,9 @@
 
 namespace polaris {
 namespace {
-struct Params {
-    std::int32_t width, height, radiusOrPhase, stride, pelOrCount;
+    struct Params {
+        std::int32_t width, height, radiusOrPhase, stride, pelOrCount;
+        std::int32_t frameBase, fieldBase;
 };
 
 class VulkanMatcher final : public Matcher {
@@ -297,6 +298,115 @@ class VulkanMatcher final : public Matcher {
             device->unmapMemory(*storage->readbackMemory);
         }
     }
+    bool estimateMulti(Size s, View a, View b, Search fine,
+                       std::span<const Matcher::CoarseInput> coarse, Fields &fineFields,
+                       std::vector<Fields> &coarseFields) override {
+        validate(s, a, b, fine);
+        struct Level {
+            Size size;
+            Search grid;
+            vk::DeviceSize stride;
+            std::size_t fieldBytes;
+            vk::DeviceSize frameOffset;
+            std::size_t readbackOffset;
+        };
+        std::vector<Level> levels;
+        auto addLevel = [&](Size size, Search grid) {
+            levels.push_back({size, grid, vk::DeviceSize(pitch(size)),
+                              std::size_t(grid.count(size)) * sizeof(Motion), 0, 0});
+        };
+        addLevel(s, fine);
+        for (const auto &input : coarse)
+            addLevel(input.size, input.grid);
+
+        vk::DeviceSize frameBytes = 0, uploadBytes = 0;
+        std::size_t readbackBytes = 0;
+        for (auto &level : levels) {
+            level.frameOffset = frameBytes;
+            level.readbackOffset = readbackBytes;
+            frameBytes += 2 * level.stride + 2 * level.fieldBytes;
+            readbackBytes += 2 * level.fieldBytes;
+        }
+        // The upload mirror must keep the same gaps as the frame layout: the
+        // per-level frame offsets include the field regions.
+        uploadBytes = frameBytes;
+        reserve(frameBytes, uploadBytes, readbackBytes);
+
+        std::vector<std::pair<View, View>> sources;
+        sources.push_back({a, b});
+        for (const auto &input : coarse)
+            sources.push_back({input.first, input.second});
+        for (std::size_t i = 0; i < levels.size(); ++i) {
+            const auto offset = levels[i].frameOffset;
+            std::memcpy(storage->uploadPtr + offset, sources[i].first.data(),
+                        std::size_t(sources[i].first.size()));
+            std::memcpy(storage->uploadPtr + offset + levels[i].stride,
+                        sources[i].second.data(), std::size_t(sources[i].second.size()));
+        }
+
+        auto cmd = *command;
+        cmd.reset();
+        cmd.begin(vk::CommandBufferBeginInfo{});
+        vk::MemoryBarrier host(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eTransferRead);
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eHost, vk::PipelineStageFlagBits::eTransfer, {}, 1, &host, 0, nullptr, 0, nullptr);
+        vk::BufferCopy uploadRegion(0, 0, uploadBytes);
+        cmd.copyBuffer(*storage->upload, *storage->frame, 1, &uploadRegion);
+        vk::MemoryBarrier transfer(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead);
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, {}, 1, &transfer, 0, nullptr, 0, nullptr);
+        for (const auto &level : levels) {
+            Params p{level.size.width, level.size.height, level.grid.radius, level.grid.stride,
+                     level.grid.pel, int(level.frameOffset / 4),
+                     int((level.frameOffset + 2 * level.stride) / 4)};
+            cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *search);
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, 1,
+                                   &storage->set, 0, nullptr);
+            cmd.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(p), &p);
+            cmd.dispatch(level.grid.columns(level.size), level.grid.rows(level.size), 2);
+            vk::MemoryBarrier shader(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader, {}, 1, &shader, 0, nullptr, 0,
+                                nullptr);
+        }
+        vk::MemoryBarrier readBarrier(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferRead);
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, {}, 1, &readBarrier, 0, nullptr, 0, nullptr);
+        std::vector<vk::BufferCopy> copies;
+        copies.reserve(levels.size());
+        for (const auto &level : levels)
+            copies.emplace_back(level.frameOffset + 2 * level.stride,
+                                vk::DeviceSize(level.readbackOffset),
+                                vk::DeviceSize(2 * level.fieldBytes));
+        cmd.copyBuffer(*storage->frame, *storage->readback, uint32_t(copies.size()), copies.data());
+        vk::MemoryBarrier download(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead);
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &download, 0, nullptr, 0, nullptr);
+        cmd.end();
+        auto queue = device->getQueue(family, 0);
+        vk::SubmitInfo submit(0, nullptr, nullptr, 1, &cmd);
+        device->resetFences(*complete);
+        queue.submit(submit, *complete);
+        if (device->waitForFences(*complete, true, UINT64_MAX) != vk::Result::eSuccess)
+            throw std::runtime_error("Vulkan compute pass did not finish");
+
+        auto load = [&](std::size_t index) {
+            const auto &level = levels[index];
+            Fields fields{Field(level.grid.count(level.size)),
+                          Field(level.grid.count(level.size))};
+            std::memcpy(fields.forward.data(), storage->readbackPtr + level.readbackOffset,
+                        std::size_t(level.fieldBytes));
+            std::memcpy(fields.reverse.data(),
+                        storage->readbackPtr + level.readbackOffset + level.fieldBytes,
+                        std::size_t(level.fieldBytes));
+            return fields;
+        };
+        fineFields = load(0);
+        coarseFields.clear();
+        for (std::size_t i = 1; i < levels.size(); ++i)
+            coarseFields.push_back(load(i));
+        residentFirst = a.data();
+        residentSecond = b.data();
+        residentWidth = s.width;
+        residentHeight = s.height;
+        residentBytes = s.bytes();
+        return true;
+    }
     Fields estimate(Size s, View a, View b, Search grid) override {
         validate(s, a, b, grid);
         static_assert(sizeof(Motion) == 3 * sizeof(std::int32_t));
@@ -309,8 +419,9 @@ class VulkanMatcher final : public Matcher {
                 std::max(2 * fieldBytes, stride));
         std::memcpy(storage->uploadPtr, a.data(), s.bytes());
         std::memcpy(storage->uploadPtr + stride, b.data(), s.bytes());
-        run(*search, {s.width, s.height, grid.radius, grid.stride, grid.pel}, grid.columns(s),
-            grid.rows(s), 2, 0, 2 * stride, 2 * stride, 2 * fieldBytes);
+        const int words = int((s.bytes() + 3) / 4);
+        run(*search, {s.width, s.height, grid.radius, grid.stride, grid.pel, 0, 2 * words},
+            grid.columns(s), grid.rows(s), 2, 0, 2 * stride, 2 * stride, 2 * fieldBytes);
         auto data = storage->readbackPtr;
         Fields fields{Field(count), Field(count)};
         std::memcpy(fields.forward.data(), data, fieldBytes);
@@ -328,3 +439,7 @@ std::unique_ptr<Matcher> make_vulkan() {
     return std::make_unique<VulkanMatcher>();
 }
 } // namespace polaris
+
+
+
+
