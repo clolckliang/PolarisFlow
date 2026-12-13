@@ -194,6 +194,31 @@ void motionCut() {
     check(Pair(s, black, white, matcher).cut(), "real cut stays");
     setCutMotion("");
 }
+
+void setEnv(const char *name, const char *value) {
+#ifdef _MSC_VER
+    _putenv_s(name, value);
+#else
+    if (value && *value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
+}
+
+void hierarchyParity(Matcher &cpu, Matcher &gpu) {
+    Size s{128, 64};
+    const auto a = pattern(s, 0), b = pattern(s, 12);
+    setEnv("POLARISFLOW_EXP_HIER", "1");
+    setEnv("POLARISFLOW_EXP_HIER_LIMIT", "16");
+    setEnv("POLARISFLOW_EXP_HIER_SCALES", "2");
+    const bool same = Pair(s, a, b, cpu, 4, Mode::Balanced).render(.5) ==
+                      Pair(s, a, b, gpu, 4, Mode::Balanced).render(.5);
+    setEnv("POLARISFLOW_EXP_HIER", "");
+    setEnv("POLARISFLOW_EXP_HIER_LIMIT", "");
+    setEnv("POLARISFLOW_EXP_HIER_SCALES", "");
+    check(same, "hierarchy CPU/Vulkan parity");
+}
 } // namespace
 int main(int argc, char **argv) try {
     timing();
@@ -207,6 +232,7 @@ int main(int argc, char **argv) try {
         auto gpu = make_vulkan();
         motion(*gpu);
         parity(*gpu);
+        hierarchyParity(cpu, *gpu);
     } else if (argc != 1) {
         throw std::invalid_argument("expected --vulkan");
     }
