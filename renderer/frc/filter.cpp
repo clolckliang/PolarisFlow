@@ -677,7 +677,8 @@ struct DiagRecord {
 class Filter final : public IBaseFilter,
                      public pfvr::IFrcSnapshot,
                      public pfvr::IFrcDiag,
-                     public pfvr::IFrcPerf {
+                     public pfvr::IFrcPerf,
+                     public pfvr::IFrcAlgo {
   public:
     Filter();
     ~Filter();
@@ -732,6 +733,7 @@ class Filter final : public IBaseFilter,
                                                   std::uint32_t *required) override;
     HRESULT STDMETHODCALLTYPE MarkNow() override;
     HRESULT STDMETHODCALLTYPE Read(pfvr::FrcPerfSnapshotV1 *out) override;
+    HRESULT STDMETHODCALLTYPE Read(pfvr::FrcAlgoSnapshotV1 *out) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -935,6 +937,8 @@ class Filter final : public IBaseFilter,
     std::mutex perfLock_;
     std::int64_t perfNowUs() const;
     void perfAdd(std::uint32_t stage, std::int64_t us);
+    polaris::PairStats algoStats_{};
+    bool algoValid_ = false;
     std::uint64_t milestone_ = 120;
 };
 
@@ -1760,6 +1764,11 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         AddRef();
         return S_OK;
     }
+    if (iid == pfvr::frcAlgoId) {
+        *out = static_cast<pfvr::IFrcAlgo *>(this);
+        AddRef();
+        return S_OK;
+    }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
 #ifdef PF_RENDERER_MODE
@@ -1854,6 +1863,39 @@ HRESULT Filter::Read(pfvr::FrcPerfSnapshotV1 *out) {
     snapshot.qpcMs = frequency.QuadPart
                          ? static_cast<std::uint64_t>(counter.QuadPart * 1000 / frequency.QuadPart)
                          : 0;
+    const std::size_t bytes = requested ? requested : sizeof(snapshot);
+    const std::size_t copy = std::min(bytes, sizeof(snapshot));
+    std::memcpy(out, &snapshot, copy);
+    out->size = static_cast<std::uint32_t>(copy);
+    return S_OK;
+}
+
+HRESULT Filter::Read(pfvr::FrcAlgoSnapshotV1 *out) {
+    if (!out)
+        return E_POINTER;
+    const std::uint32_t requested = out->size;
+    if (requested != 0 && requested < sizeof(pfvr::FrcAlgoSnapshotV1))
+        return E_INVALIDARG;
+    pfvr::FrcAlgoSnapshotV1 snapshot{};
+    snapshot.size = sizeof(snapshot);
+    snapshot.version = 1;
+    {
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (algoValid_) {
+            snapshot.phase = algoStats_.phase;
+            snapshot.cut = algoStats_.cut ? 1 : 0;
+            snapshot.same = algoStats_.same ? 1 : 0;
+            snapshot.valid |= 1 | 16;
+            if (algoStats_.blocks > 0) {
+                snapshot.blocks = algoStats_.blocks;
+                snapshot.meanX = algoStats_.meanX;
+                snapshot.meanY = algoStats_.meanY;
+                snapshot.residual = algoStats_.residual;
+                snapshot.confidence = algoStats_.confidence;
+                snapshot.valid |= 2 | 4 | 8;
+            }
+        }
+    }
     const std::size_t bytes = requested ? requested : sizeof(snapshot);
     const std::size_t copy = std::min(bytes, sizeof(snapshot));
     std::memcpy(out, &snapshot, copy);
@@ -2978,6 +3020,8 @@ HRESULT Filter::onSample(IMediaSample *sample) {
             const std::int64_t generateStart = perfNowUs();
             pipeline_->push(View(source, std::size_t(format_.packed())), emit);
             perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
+            algoStats_ = pipeline_->lastStats();
+            algoValid_ = true;
             ++segmentIndex_;
         }
     }
@@ -3024,6 +3068,8 @@ HRESULT Filter::onEndOfStream() {
                 outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
             });
             perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
+            algoStats_ = pipeline_->lastStats();
+            algoValid_ = true;
         }
         deliverBatch(outputs, gen, span);
     }

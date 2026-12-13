@@ -260,6 +260,7 @@ struct DiagWindowState {
     HWND hwnd = nullptr;
     pfvr::IFrcDiag *diag = nullptr;
     pfvr::IFrcPerf *perf = nullptr;
+    pfvr::IFrcAlgo *algo = nullptr;
     std::wstring prefix;
     std::wstring status;
 };
@@ -335,6 +336,27 @@ void printPerf(pfvr::IFrcPerf *perf) {
                  double(snapshot.frameBytes) / 1024.0,
                  static_cast<unsigned long long>(snapshot.bufferedFrames),
                  double(snapshot.estimatedBytes) / 1024.0);
+}
+
+void printAlgo(pfvr::IFrcAlgo *algo) {
+    if (!algo)
+        return;
+    pfvr::FrcAlgoSnapshotV1 snapshot{};
+    snapshot.size = 0;
+    if (FAILED(algo->Read(&snapshot)))
+        return;
+    std::wprintf(L"algo phase=%.2f cut=%u same=%u frozen=%u blocks=%d valid=0x%X\n",
+                 snapshot.phase, snapshot.cut, snapshot.same, snapshot.frozen, snapshot.blocks,
+                 snapshot.valid);
+    if ((snapshot.valid & 2) != 0)
+        std::wprintf(L"algo motion meanX=%.2f meanY=%.2f px\n", snapshot.meanX, snapshot.meanY);
+    else
+        std::wprintf(L"algo motion -\n");
+    if ((snapshot.valid & 4) != 0)
+        std::wprintf(L"algo residual=%.2f confidence=%.2f\n", snapshot.residual,
+                     snapshot.confidence);
+    else
+        std::wprintf(L"algo residual/confidence -\n");
 }
 
 void exportDiagWindow(bool csv) {
@@ -490,6 +512,29 @@ LRESULT CALLBACK diagWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
                 TextOutW(dc, 16, perfY + 36, memory, static_cast<int>(wcslen(memory)));
             }
         }
+        if (g_diagWindow->algo) {
+            pfvr::FrcAlgoSnapshotV1 algo{};
+            algo.size = 0;
+            if (SUCCEEDED(g_diagWindow->algo->Read(&algo))) {
+                wchar_t vec[64] = L"vec -";
+                wchar_t residual[32] = L"-";
+                wchar_t confidence[32] = L"-";
+                if ((algo.valid & 2) != 0)
+                    swprintf_s(vec, L"vec %+.2f,%+.2f px", algo.meanX, algo.meanY);
+                if ((algo.valid & 4) != 0)
+                    swprintf_s(residual, L"%.1f", algo.residual);
+                if ((algo.valid & 8) != 0)
+                    swprintf_s(confidence, L"%.2f", algo.confidence);
+                wchar_t line[256]{};
+                if ((algo.valid & 1) != 0)
+                    swprintf_s(line, L"algo phase %.2f  %ls  resid %ls  conf %ls  cut %ls  ROI %ls",
+                               algo.phase, vec, residual, confidence,
+                               algo.cut ? L"yes" : L"no", (algo.valid & 32) ? L"frozen" : L"-");
+                else
+                    wcscpy_s(line, L"algo -");
+                TextOutW(dc, 16, client.bottom - 92, line, static_cast<int>(wcslen(line)));
+            }
+        }
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -499,7 +544,7 @@ LRESULT CALLBACK diagWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
 }
 
 HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, pfvr::IFrcPerf *perf,
-                      const std::wstring &prefix) {
+                      pfvr::IFrcAlgo *algo, const std::wstring &prefix) {
     static bool registered = false;
     constexpr wchar_t className[] = L"PolarisFlowDiagWindow";
     if (!registered) {
@@ -518,6 +563,7 @@ HWND createDiagWindow(HWND owner, pfvr::IFrcDiag *diag, pfvr::IFrcPerf *perf,
     g_diagWindow = new DiagWindowState;
     g_diagWindow->diag = diag;
     g_diagWindow->perf = perf;
+    g_diagWindow->algo = algo;
     g_diagWindow->prefix = prefix;
     g_diagWindow->status = L"ready";
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, className, L"PolarisFlow diagnostics",
@@ -554,6 +600,7 @@ int wmain(int argc, wchar_t **argv) {
     std::wstring diagExport;
     bool diagWindowEnabled = false;
     bool perfPrint = false;
+    bool algoPrint = false;
     double seekTo = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
@@ -577,6 +624,8 @@ int wmain(int argc, wchar_t **argv) {
             diagWindowEnabled = true;
         else if (arg == L"--perf")
             perfPrint = true;
+        else if (arg == L"--algo")
+            algoPrint = true;
         else if (arg == L"--seek" && i + 1 < argc)
             seekTo = _wtof(argv[++i]);
         else if (arg.rfind(L"--", 0) != 0)
@@ -719,9 +768,11 @@ int wmain(int argc, wchar_t **argv) {
     renderer->QueryInterface(pfvr::frcDiagId, reinterpret_cast<void **>(&diagStatus));
     pfvr::IFrcPerf *perfStatus = nullptr;
     renderer->QueryInterface(pfvr::frcPerfId, reinterpret_cast<void **>(&perfStatus));
+    pfvr::IFrcAlgo *algoStatus = nullptr;
+    renderer->QueryInterface(pfvr::frcAlgoId, reinterpret_cast<void **>(&algoStatus));
     HWND diagWindow = nullptr;
     if (diagWindowEnabled)
-        diagWindow = createDiagWindow(window, diagStatus, perfStatus,
+        diagWindow = createDiagWindow(window, diagStatus, perfStatus, algoStatus,
                                       diagExport.empty() ? L"diag" : diagExport);
     if (diagWindowEnabled)
         std::wprintf(L"diag window=%p\n", diagWindow);
@@ -848,12 +899,16 @@ int wmain(int argc, wchar_t **argv) {
 
     if (perfPrint)
         printPerf(perfStatus);
+    if (algoPrint)
+        printAlgo(algoStatus);
     if (diagWindow)
         DestroyWindow(diagWindow);
     if (diagStatus)
         diagStatus->Release();
     if (perfStatus)
         perfStatus->Release();
+    if (algoStatus)
+        algoStatus->Release();
     delete g_diagWindow;
     g_diagWindow = nullptr;
 

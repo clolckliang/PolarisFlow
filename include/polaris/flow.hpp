@@ -54,6 +54,18 @@ enum class Mode { Reference, Blend, Balanced, Dense, Overlap, Pyramid };
 struct Projected {
     std::int32_t x, y, weight;
 };
+// Read-only algorithm summary for the OSD. Motion is in luma pixels, residual
+// is the mean SAD per pixel and confidence is the fraction of low-residual
+// blocks; all values are zero when no field was estimated.
+struct PairStats {
+    double phase = 0.0;
+    double meanX = 0.0, meanY = 0.0;
+    double residual = 0.0;
+    double confidence = 0.0;
+    int blocks = 0;
+    bool cut = false;
+    bool same = false;
+};
 class Matcher {
     friend class Pair;
     virtual Frame warp(Size, View, View, Search, int phase, std::span<const Projected>);
@@ -87,6 +99,7 @@ class Pair {
   public:
     Pair(Size size, View a, View b, Matcher &matcher, int radius = 4, Mode mode = Mode::Balanced);
     bool cut() const { return cut_; }
+    PairStats stats() const;
     Frame render(double phase) const;
 
   private:

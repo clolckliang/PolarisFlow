@@ -167,6 +167,27 @@ struct IFrcPerf : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Read(FrcPerfSnapshotV1 *out) = 0;
 };
 
+// OSD-05 algorithm page: last estimated pair, read-only.
+struct FrcAlgoSnapshotV1 {
+    std::uint32_t size = sizeof(FrcAlgoSnapshotV1);
+    std::uint32_t version = 1;
+    std::uint32_t valid = 0; // 1 phase, 2 motion, 4 residual, 8 confidence,
+                             // 16 cut, 32 frozen ROI (unsupported today)
+    std::uint32_t cut = 0;
+    std::uint32_t same = 0;
+    std::uint32_t frozen = 0;
+    std::int32_t blocks = 0;
+    double phase = 0.0;
+    double meanX = 0.0, meanY = 0.0;
+    double residual = 0.0;
+    double confidence = 0.0;
+};
+inline constexpr GUID frcAlgoId = {
+    0x2a7d5c94, 0x63e1, 0x4b82, {0xb5, 0x08, 0x4f, 0xd2, 0x91, 0x3c, 0x77, 0x6e}};
+struct IFrcAlgo : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Read(FrcAlgoSnapshotV1 *out) = 0;
+};
+
 // Creates the frame interpolation filter. The caller owns the returned reference.
 HRESULT createFilter(REFIID iid, void **out);
 // Creates the read-only property page. The caller owns the returned reference.

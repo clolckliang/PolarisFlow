@@ -265,6 +265,32 @@ Pair::Pair(Size s, View a, View b, Matcher &matcher, int radius, Mode mode)
             cut_ = false;
     }
 }
+PairStats Pair::stats() const {
+    PairStats out;
+    out.cut = cut_;
+    out.same = same_;
+    if (same_ || fields_.forward.empty())
+        return out;
+    const int count = grid_.count(size_);
+    const int pel = grid_.pel > 0 ? grid_.pel : 1;
+    double sumX = 0, sumY = 0, sumSad = 0;
+    int lowResidual = 0;
+    for (int i = 0; i < count && i < static_cast<int>(fields_.forward.size()); ++i) {
+        const Motion &motion = fields_.forward[i];
+        sumX += double(motion.x) / pel;
+        sumY += double(motion.y) / pel;
+        sumSad += double(motion.sad);
+        if (motion.sad <= block * block * 8)
+            ++lowResidual;
+    }
+    out.blocks = count;
+    out.meanX = sumX / count;
+    out.meanY = sumY / count;
+    out.residual = sumSad / count / (block * block);
+    out.confidence = double(lowResidual) / count;
+    return out;
+}
+
 void Pair::verify(Size s, const Fields &fields, Search grid) {
     const int limit = grid.radius * grid.pel;
     for (const auto *field : {&fields.forward, &fields.reverse}) {

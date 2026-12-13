@@ -65,6 +65,24 @@ perf mem frame=337.5KB buffered=2 estimated=675.0KB
 
 `deliver` 与 `pace` 接近帧间隔，说明下游提交在等待显示节奏；GPU 内部阶段与 Present 仍无 API 数据，保持未支持。
 
+## 算法页（OSD-05）
+
+- `PairStats` 从已估计的 `Fields` 汇总：块数、平均矢量（像素）、平均 SAD/像素（残差）、低残差块比例（置信度）、`cut`、`same`；不改变搜索或合成。
+- `IFrcAlgo` 快照字段与有效位：`1 phase`、`2 motion`、`4 residual`、`8 confidence`、`16 cut`、`32 frozen ROI`（当前不支持，始终为 0）。
+- 诊断窗口在性能面板下方显示一行 `algo phase ... vec ... resid ... conf ... cut ... ROI -`；`pf-preview --algo` 同时打印到控制台。
+
+实测（bikes.mp4，1080p→60，4 s）：
+
+```
+algo phase=0.83 cut=0 same=0 frozen=0 blocks=2720 valid=0x1F
+algo motion meanX=-1.96 meanY=1.12 px
+algo residual=3.36 confidence=0.91
+```
+
+静止画面（syncflash40 的黑/白保持段）返回 `same=1 blocks=0`，UI 将 motion/residual 显示为“-”，不会把 0 当作测量值。
+
+**限制**：`cut` 是 Pair 的直方图切镜判定（含 motion-consistency 第二意见），不是逐输出帧；ROI 冻结没有算法实现，保持未支持；相位取最近一次交付的 slot phase。
+
 ## 仍未完成
 
 - 截图/视觉验收（当前桌面会话抓屏挂起）；

@@ -21,6 +21,7 @@ class Pipeline {
     void setPassthrough(bool on) { passthrough_ = on; }
     bool passthrough() const { return passthrough_; }
     std::uint64_t emitted() const { return emitted_; }
+    const polaris::PairStats &lastStats() const { return stats_; }
 
   private:
     void deliver(const Pair &pair, const Slot &slot, const Emit &emit);
@@ -36,5 +37,6 @@ class Pipeline {
     std::uint64_t emitted_ = 0;
     bool started_ = false;
     bool passthrough_ = false;
+    polaris::PairStats stats_{};
 };
 } // namespace polaris::frc

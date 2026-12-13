@@ -1493,6 +1493,57 @@ void perfApi() {
     perf->Release();
     check(h.filter->Stop(), "stop performance filter");
 }
+
+// OSD-05: Pair exposes motion/residual/confidence without changing synthesis.
+void pairStatistics() {
+    const int width = 64, height = 64;
+    const std::size_t bytes = std::size_t(width) * height * 3 / 2;
+    polaris::Frame a(bytes, 0), b(bytes, 0);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            a[std::size_t(y) * width + x] = static_cast<Byte>((x * 5 + y * 3) & 0xff);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            b[std::size_t(y) * width + x] = a[std::size_t(y) * width + (x > 0 ? x - 1 : 0)];
+    polaris::CpuMatcher matcher;
+    const polaris::Size size{width, height};
+    polaris::Pair pair(size, polaris::View(a), polaris::View(b), matcher, 4,
+                       polaris::Mode::Balanced);
+    const polaris::PairStats stats = pair.stats();
+    require(stats.blocks > 0, "pair stats cover the motion grid");
+    require((stats.meanX > 0.2 || stats.meanX < -0.2) && stats.meanY < 1.0,
+            "pair motion follows the shifted frame");
+    require(stats.residual >= 0.0 && stats.residual <= 255.0, "residual in luma range");
+    require(stats.confidence >= 0.0 && stats.confidence <= 1.0, "confidence normalized");
+    polaris::Pair identical(size, polaris::View(a), polaris::View(a), matcher, 4,
+                            polaris::Mode::Balanced);
+    require(identical.stats().same, "identical frames are reported as same");
+}
+
+// OSD-05: filter snapshot and the unsupported ROI freeze bit.
+void algoApi() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness h;
+    h.push(64, 0);
+    h.push(64, 416667);
+    h.push(64, 833333);
+    pfvr::IFrcAlgo *algo = nullptr;
+    check(h.filter->QueryInterface(pfvr::frcAlgoId, reinterpret_cast<void **>(&algo)),
+          "algorithm interface");
+    pfvr::FrcAlgoSnapshotV1 snapshot{};
+    snapshot.size = 0;
+    check(algo->Read(&snapshot), "read algorithm snapshot");
+    require(snapshot.version == 1 && snapshot.size == sizeof(pfvr::FrcAlgoSnapshotV1),
+            "algorithm header");
+    require((snapshot.valid & 1) != 0, "phase is valid");
+    require((snapshot.valid & 16) != 0, "cut flag is valid");
+    require(snapshot.same == 1, "constant frames are reported same");
+    require((snapshot.valid & 32) == 0 && snapshot.frozen == 0,
+            "ROI freeze stays unsupported");
+    algo->Release();
+    check(h.filter->Stop(), "stop algorithm filter");
+}
 } // namespace
 
 int main() {
@@ -1516,6 +1567,8 @@ int main() {
     diagnosticsApi();
     diagnosticsReplay();
     perfApi();
+    pairStatistics();
+    algoApi();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");
