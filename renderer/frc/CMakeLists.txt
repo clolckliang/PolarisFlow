@@ -1,0 +1,24 @@
+# DirectShow frame interpolation filter and its graph-free tests.
+add_library(pf-frc-core STATIC schedule.cpp pipeline.cpp filter.cpp)
+target_include_directories(pf-frc-core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/renderer
+  ${CMAKE_SOURCE_DIR}/include)
+target_compile_features(pf-frc-core PUBLIC cxx_std_20)
+target_compile_definitions(pf-frc-core PUBLIC NOMINMAX UNICODE _UNICODE)
+target_link_libraries(pf-frc-core PUBLIC polaris ole32 oleaut32 uuid strmiids user32)
+
+add_library(pf-frc MODULE entry.cpp PolarisFlowFRC.def)
+set_target_properties(pf-frc PROPERTIES PREFIX "" OUTPUT_NAME PolarisFlowFRC SUFFIX ".ax")
+target_link_libraries(pf-frc PRIVATE pf-frc-core)
+target_compile_definitions(pf-frc PRIVATE NOMINMAX UNICODE _UNICODE)
+# The exports come from the .def file, so MSVC asks for PRIVATE on each one.
+target_link_options(pf-frc PRIVATE /IGNORE:4104)
+
+if(BUILD_TESTING)
+  add_executable(pf-frc-check ${CMAKE_SOURCE_DIR}/tests/filter_graph.cpp)
+  target_link_libraries(pf-frc-check PRIVATE pf-frc-core)
+  target_compile_definitions(pf-frc-check PRIVATE NOMINMAX UNICODE _UNICODE)
+  add_test(NAME filter-graph COMMAND pf-frc-check)
+  add_test(NAME filter-dll COMMAND pf-frc-check $<TARGET_FILE:pf-frc>)
+endif()

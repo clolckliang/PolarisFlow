@@ -1,0 +1,849 @@
+// DirectShow transform filter: NV12 in, NV12 out, 24/30 -> 60.
+// Passthrough by default; POLARISFLOW_FRC=1 enables interpolation.
+#include "frc/filter.hpp"
+#include "frc/pipeline.hpp"
+#include "ids.hpp"
+#include "polaris/flow.hpp"
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <strsafe.h>
+
+namespace {
+using namespace polaris;
+
+constexpr wchar_t pinIn[] = L"Input";
+constexpr wchar_t pinOut[] = L"Output";
+constexpr wchar_t filterName[] = L"PolarisFlow FRC";
+std::atomic<long> live{0};
+
+struct Format {
+    Size size{0, 0};
+    bool valid = false;
+    int bytes() const { return size.bytes(); }
+};
+
+bool parseFormat(const AM_MEDIA_TYPE *type, Format &out, Rate &source) {
+    out = {};
+    if (!type || type->majortype != MEDIATYPE_Video || type->subtype != MEDIASUBTYPE_NV12)
+        return false;
+    if (type->formattype != FORMAT_VideoInfo || !type->pbFormat ||
+        type->cbFormat < sizeof(VIDEOINFOHEADER))
+        return false;
+    const auto *header = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat);
+    try {
+        const Size size{int(header->bmiHeader.biWidth), int(header->bmiHeader.biHeight)};
+        const int bytes = size.bytes();
+        if (header->bmiHeader.biSizeImage && int(header->bmiHeader.biSizeImage) != bytes)
+            return false;
+        out.size = size;
+        out.valid = true;
+    } catch (...) {
+        return false;
+    }
+    const double average = double(header->AvgTimePerFrame);
+    source = average > 0 ? Rate{int(std::lround(10000000.0 / average)), 1} : Rate{24, 1};
+    return true;
+}
+
+class Filter;
+
+// Minimal empty enumerator: the graph negotiates through QueryAccept.
+class EmptyTypes final : public IEnumMediaTypes {
+    std::atomic<ULONG> refs_{1};
+    ~EmptyTypes() = default;
+
+  public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IEnumMediaTypes)
+            return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG, AM_MEDIA_TYPE **, ULONG *fetched) override {
+        if (fetched)
+            *fetched = 0;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG) override { return S_FALSE; }
+    HRESULT STDMETHODCALLTYPE Reset() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumMediaTypes **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = new (std::nothrow) EmptyTypes;
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+class PinBase : public IPin {
+  public:
+    PinBase(Filter *owner, PIN_DIRECTION dir, const wchar_t *name)
+        : owner_(owner), dir_(dir), name_(name) {
+        ++live;
+    }
+    ~PinBase() {
+        freeType();
+        --live;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = refs_.fetch_sub(1) - 1;
+        if (!left)
+            delete this;
+        return left;
+    }
+
+    HRESULT STDMETHODCALLTYPE Connect(IPin *other, const AM_MEDIA_TYPE *type) override;
+    HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin *other, const AM_MEDIA_TYPE *type) override;
+    HRESULT STDMETHODCALLTYPE Disconnect() override;
+    HRESULT STDMETHODCALLTYPE ConnectedTo(IPin **pin) override;
+    HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE *type) override;
+    HRESULT STDMETHODCALLTYPE QueryPinInfo(PIN_INFO *info) override;
+    HRESULT STDMETHODCALLTYPE QueryDirection(PIN_DIRECTION *dir) override;
+    HRESULT STDMETHODCALLTYPE QueryId(LPWSTR *id) override;
+    HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE *type) override {
+        Format format;
+        Rate source;
+        return parseFormat(type, format, source) ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes **out) override;
+    HRESULT STDMETHODCALLTYPE QueryInternalConnections(IPin **, ULONG *) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE EndOfStream() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE BeginFlush() override;
+    HRESULT STDMETHODCALLTYPE EndFlush() override;
+    HRESULT STDMETHODCALLTYPE NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override;
+
+    virtual HRESULT connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
+        return E_UNEXPECTED;
+    }
+    virtual HRESULT connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) {
+        return E_UNEXPECTED;
+    }
+
+    Filter *owner() const { return owner_; }
+    IPin *peer() const { return peer_; }
+    bool connected() const { return peer_ != nullptr; }
+    void attach(IPin *peer, const AM_MEDIA_TYPE *type);
+
+  protected:
+    void freeType();
+
+    Filter *owner_;
+    PIN_DIRECTION dir_;
+    const wchar_t *name_;
+    std::atomic<ULONG> refs_{1};
+    IPin *peer_ = nullptr;
+    AM_MEDIA_TYPE *type_ = nullptr;
+};
+
+class InputPin final : public PinBase, public IMemInputPin {
+  public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return PinBase::AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return PinBase::Release(); }
+    explicit InputPin(Filter *owner) : PinBase(owner, PINDIR_INPUT, pinIn) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
+    HRESULT STDMETHODCALLTYPE Connect(IPin *other, const AM_MEDIA_TYPE *type) override {
+        return connectUpstream(other, type);
+    }
+    HRESULT STDMETHODCALLTYPE connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) override;
+    HRESULT STDMETHODCALLTYPE EndOfStream() override;
+    HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator **out) override {
+        if (out)
+            *out = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator *, BOOL) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetAllocatorRequirements(ALLOCATOR_PROPERTIES *) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE Receive(IMediaSample *sample) override;
+    HRESULT STDMETHODCALLTYPE ReceiveMultiple(IMediaSample **samples, long count,
+                                              long *processed) override {
+        long done = 0;
+        while (done < count) {
+            const HRESULT hr = Receive(samples[done]);
+            if (FAILED(hr))
+                break;
+            ++done;
+        }
+        if (processed)
+            *processed = done;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ReceiveCanBlock() override { return S_FALSE; }
+};
+
+class OutputPin final : public PinBase {
+  public:
+    explicit OutputPin(Filter *owner) : PinBase(owner, PINDIR_OUTPUT, pinOut) {}
+    HRESULT STDMETHODCALLTYPE Connect(IPin *other, const AM_MEDIA_TYPE *type) override {
+        return connectDownstream(other, type);
+    }
+    HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin *, const AM_MEDIA_TYPE *) override {
+        return E_UNEXPECTED;
+    }
+    HRESULT STDMETHODCALLTYPE connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) override;
+    HRESULT STDMETHODCALLTYPE Disconnect() override;
+    HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE *type) override {
+        Format format;
+        Rate source;
+        return parseFormat(type, format, source) ? S_OK : S_FALSE;
+    }
+
+    HRESULT deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end);
+    HRESULT forward(IMediaSample *sample);
+    void beginStream();
+    void endStream();
+
+  private:
+    IMemInputPin *sink_ = nullptr;
+    IMemAllocator *allocator_ = nullptr;
+};
+
+class Filter final : public IBaseFilter {
+  public:
+    Filter();
+    ~Filter();
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = refs_.fetch_sub(1) - 1;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE GetClassID(CLSID *cls) override {
+        if (!cls)
+            return E_POINTER;
+        *cls = pfvr::frcId;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Stop() override;
+    HRESULT STDMETHODCALLTYPE Pause() override;
+    HRESULT STDMETHODCALLTYPE Run(REFERENCE_TIME) override;
+    HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE *state) override;
+    HRESULT STDMETHODCALLTYPE SetSyncSource(IReferenceClock *clock) override;
+    HRESULT STDMETHODCALLTYPE GetSyncSource(IReferenceClock **clock) override;
+    HRESULT STDMETHODCALLTYPE EnumPins(IEnumPins **out) override;
+    HRESULT STDMETHODCALLTYPE FindPin(LPCWSTR id, IPin **pin) override;
+    HRESULT STDMETHODCALLTYPE QueryFilterInfo(FILTER_INFO *info) override;
+    HRESULT STDMETHODCALLTYPE JoinFilterGraph(IFilterGraph *graph, LPCWSTR name) override;
+    HRESULT STDMETHODCALLTYPE QueryVendorInfo(LPWSTR *info) override {
+        if (info)
+            *info = nullptr;
+        return E_NOTIMPL;
+    }
+
+    HRESULT onSample(IMediaSample *sample);
+    HRESULT onEndOfStream();
+    void onFlush(bool begin);
+    void onNewSegment();
+    HRESULT configure(const AM_MEDIA_TYPE *type);
+    bool enabled() const { return enabled_; }
+
+    InputPin *input() const { return input_; }
+    OutputPin *output() const { return output_; }
+
+  private:
+    REFERENCE_TIME duration() const {
+        return REFERENCE_TIME(10000000LL * target_.den / target_.num);
+    }
+
+    std::atomic<ULONG> refs_{1};
+    FILTER_STATE state_ = State_Stopped;
+    IFilterGraph *graph_ = nullptr;
+    IReferenceClock *clock_ = nullptr;
+    InputPin *input_ = nullptr;
+    OutputPin *output_ = nullptr;
+    CpuMatcher matcher_;
+    Format format_;
+    Rate source_{24, 1}, target_{60, 1};
+    std::unique_ptr<frc::Pipeline> pipeline_;
+    bool flushing_ = false;
+    bool enabled_ = false;
+    std::uint64_t dropped_ = 0, delivered_ = 0;
+};
+
+// ---------------------------------------------------------------- pins
+
+void PinBase::attach(IPin *peer, const AM_MEDIA_TYPE *type) {
+    freeType();
+    peer_ = peer;
+    if (peer_)
+        peer_->AddRef();
+    if (type) {
+        type_ = static_cast<AM_MEDIA_TYPE *>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
+        if (type_) {
+            *type_ = *type;
+            type_->pbFormat = nullptr;
+            type_->cbFormat = 0;
+            if (type->pbFormat && type->cbFormat) {
+                type_->pbFormat = static_cast<BYTE *>(CoTaskMemAlloc(type->cbFormat));
+                if (type_->pbFormat) {
+                    std::memcpy(type_->pbFormat, type->pbFormat, type->cbFormat);
+                    type_->cbFormat = type->cbFormat;
+                }
+            }
+        }
+    }
+}
+
+void PinBase::freeType() {
+    if (!type_)
+        return;
+    if (type_->pbFormat)
+        CoTaskMemFree(type_->pbFormat);
+    CoTaskMemFree(type_);
+    type_ = nullptr;
+}
+
+HRESULT PinBase::QueryInterface(REFIID iid, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_IPin)
+        return E_NOINTERFACE;
+    *out = this;
+    AddRef();
+    return S_OK;
+}
+
+HRESULT PinBase::Connect(IPin *other, const AM_MEDIA_TYPE *type) {
+    return dir_ == PINDIR_INPUT ? connectUpstream(other, type) : connectDownstream(other, type);
+}
+
+HRESULT PinBase::ReceiveConnection(IPin *other, const AM_MEDIA_TYPE *type) {
+    if (!other || !type)
+        return E_POINTER;
+    if (peer_)
+        return VFW_E_ALREADY_CONNECTED;
+    const HRESULT hr = owner_->configure(type);
+    if (FAILED(hr))
+        return hr;
+    attach(other, type);
+    return S_OK;
+}
+
+HRESULT PinBase::Disconnect() {
+    if (!peer_)
+        return S_FALSE;
+    IPin *peer = peer_;
+    peer_ = nullptr;
+    peer->Release();
+    freeType();
+    return S_OK;
+}
+
+HRESULT PinBase::ConnectedTo(IPin **pin) {
+    if (!pin)
+        return E_POINTER;
+    if (!peer_)
+        return VFW_E_NOT_CONNECTED;
+    *pin = peer_;
+    peer_->AddRef();
+    return S_OK;
+}
+
+HRESULT PinBase::ConnectionMediaType(AM_MEDIA_TYPE *type) {
+    if (!type)
+        return E_POINTER;
+    if (!type_)
+        return VFW_E_NOT_CONNECTED;
+    *type = *type_;
+    type->pbFormat = nullptr;
+    type->cbFormat = 0;
+    if (type_->pbFormat && type_->cbFormat) {
+        type->pbFormat = static_cast<BYTE *>(CoTaskMemAlloc(type_->cbFormat));
+        if (!type->pbFormat)
+            return E_OUTOFMEMORY;
+        std::memcpy(type->pbFormat, type_->pbFormat, type_->cbFormat);
+        type->cbFormat = type_->cbFormat;
+    }
+    return S_OK;
+}
+
+HRESULT PinBase::QueryPinInfo(PIN_INFO *info) {
+    if (!info)
+        return E_POINTER;
+    info->pFilter = static_cast<IBaseFilter *>(owner_);
+    owner_->AddRef();
+    info->dir = dir_;
+    StringCchCopyW(info->achName, 128, name_);
+    return S_OK;
+}
+
+HRESULT PinBase::QueryDirection(PIN_DIRECTION *dir) {
+    if (!dir)
+        return E_POINTER;
+    *dir = dir_;
+    return S_OK;
+}
+
+HRESULT PinBase::QueryId(LPWSTR *id) {
+    if (!id)
+        return E_POINTER;
+    const auto size = (wcslen(name_) + 1) * sizeof(wchar_t);
+    auto *text = static_cast<wchar_t *>(CoTaskMemAlloc(size));
+    if (!text)
+        return E_OUTOFMEMORY;
+    std::memcpy(text, name_, size);
+    *id = text;
+    return S_OK;
+}
+
+HRESULT PinBase::EnumMediaTypes(IEnumMediaTypes **out) {
+    if (!out)
+        return E_POINTER;
+    *out = new (std::nothrow) EmptyTypes;
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT PinBase::BeginFlush() {
+    owner_->onFlush(true);
+    return S_OK;
+}
+
+HRESULT PinBase::EndFlush() {
+    owner_->onFlush(false);
+    return S_OK;
+}
+
+HRESULT PinBase::NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) {
+    owner_->onNewSegment();
+    return S_OK;
+}
+
+HRESULT InputPin::QueryInterface(REFIID iid, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IMemInputPin) {
+        *out = static_cast<IMemInputPin *>(this);
+        AddRef();
+        return S_OK;
+    }
+    return PinBase::QueryInterface(iid, out);
+}
+
+HRESULT InputPin::connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) {
+    if (!other || !type)
+        return E_POINTER;
+    const HRESULT hr = other->ReceiveConnection(this, type);
+    if (FAILED(hr))
+        return hr;
+    attach(other, type);
+    return S_OK;
+}
+
+HRESULT InputPin::Receive(IMediaSample *sample) {
+    if (!connected())
+        return VFW_E_NOT_CONNECTED;
+    return owner_->onSample(sample);
+}
+
+HRESULT InputPin::EndOfStream() {
+    return owner_->onEndOfStream();
+}
+
+HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
+    if (!other || !type)
+        return E_POINTER;
+    if (peer())
+        return VFW_E_ALREADY_CONNECTED;
+    Format format;
+    Rate source;
+    if (!parseFormat(type, format, source))
+        return VFW_E_TYPE_NOT_ACCEPTED;
+    HRESULT hr = other->ReceiveConnection(this, type);
+    if (FAILED(hr))
+        return hr;
+    IMemInputPin *sink = nullptr;
+    hr = other->QueryInterface(IID_IMemInputPin, reinterpret_cast<void **>(&sink));
+    if (FAILED(hr)) {
+        other->Disconnect();
+        return hr;
+    }
+    IMemAllocator *allocator = nullptr;
+    hr = sink->GetAllocator(&allocator);
+    ALLOCATOR_PROPERTIES props{2, long(format.size.bytes()), 1, 0};
+    ALLOCATOR_PROPERTIES actual{};
+    if (SUCCEEDED(hr) && allocator) {
+        hr = allocator->SetProperties(&props, &actual);
+        if (SUCCEEDED(hr) && actual.cbBuffer < props.cbBuffer)
+            hr = E_OUTOFMEMORY;
+        if (SUCCEEDED(hr))
+            hr = allocator->Commit();
+    }
+    if (FAILED(hr)) {
+        if (allocator)
+            allocator->Release();
+        sink->Release();
+        other->Disconnect();
+        return hr;
+    }
+    allocator_ = allocator;
+    sink_ = sink;
+    attach(other, type);
+    owner()->configure(type);
+    return S_OK;
+}
+
+HRESULT OutputPin::Disconnect() {
+    endStream();
+    return PinBase::Disconnect();
+}
+
+void OutputPin::beginStream() {
+    if (allocator_)
+        allocator_->Commit();
+}
+
+void OutputPin::endStream() {
+    if (allocator_) {
+        allocator_->Decommit();
+        allocator_->Release();
+        allocator_ = nullptr;
+    }
+    if (sink_) {
+        sink_->Release();
+        sink_ = nullptr;
+    }
+}
+
+HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end) {
+    if (!allocator_ || !sink_)
+        return VFW_E_NOT_CONNECTED;
+    IMediaSample *sample = nullptr;
+    HRESULT hr = allocator_->GetBuffer(&sample, nullptr, nullptr, 0);
+    if (FAILED(hr))
+        return hr;
+    BYTE *target = nullptr;
+    if (SUCCEEDED(sample->GetPointer(&target)) && target)
+        std::memcpy(target, bytes.data(), bytes.size());
+    else
+        hr = E_FAIL;
+    if (SUCCEEDED(hr)) {
+        sample->SetActualDataLength(long(bytes.size()));
+        sample->SetTime(&start, &end);
+        sample->SetSyncPoint(TRUE);
+        sample->SetPreroll(FALSE);
+        hr = sink_->Receive(sample);
+    }
+    sample->Release();
+    return hr;
+}
+
+HRESULT OutputPin::forward(IMediaSample *sample) {
+    if (!sink_)
+        return VFW_E_NOT_CONNECTED;
+    sample->AddRef();
+    const HRESULT hr = sink_->Receive(sample);
+    sample->Release();
+    return hr;
+}
+
+// ---------------------------------------------------------------- filter
+
+Filter::Filter() {
+    ++live;
+    char flag[8]{};
+    size_t needed = 0;
+    if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC") == 0 && flag[0] == '1')
+        enabled_ = true;
+    input_ = new (std::nothrow) InputPin(this);
+    output_ = new (std::nothrow) OutputPin(this);
+    if (!input_ || !output_)
+        throw std::bad_alloc();
+}
+
+Filter::~Filter() {
+    pipeline_.reset();
+    input_->Release();
+    output_->Release();
+    if (clock_)
+        clock_->Release();
+    if (graph_)
+        graph_->Release();
+    --live;
+}
+
+HRESULT Filter::QueryInterface(REFIID iid, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
+        iid != IID_IPersist)
+        return E_NOINTERFACE;
+    *out = static_cast<IBaseFilter *>(this);
+    AddRef();
+    return S_OK;
+}
+
+HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
+    Format format;
+    Rate source{24, 1};
+    if (!parseFormat(type, format, source))
+        return VFW_E_TYPE_NOT_ACCEPTED;
+    if (format_.valid && (format_.size.width != format.size.width ||
+                          format_.size.height != format.size.height))
+        return VFW_E_TYPE_NOT_ACCEPTED;
+    format_ = format;
+    source_ = source;
+    if (source_.num <= 0)
+        source_ = Rate{24, 1};
+    // 24/30 -> 60; faster sources double so the cadence stays inside 1..16x.
+    target_ = Rate{60, 1};
+    if (source_.num >= target_.num * 2)
+        target_ = Rate{source_.num * 2, 1};
+    try {
+        pipeline_ = std::make_unique<frc::Pipeline>(format_.size, source_, target_, Mode::Balanced,
+                                                    4, matcher_);
+        pipeline_->setPassthrough(!enabled_);
+    } catch (...) {
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
+HRESULT Filter::onSample(IMediaSample *sample) {
+    if (flushing_ || !format_.valid)
+        return S_FALSE;
+    if (!enabled_) {
+        // Passthrough keeps the decoder's own sample, timestamps and flags.
+        const HRESULT hr = output_->forward(sample);
+        ++(SUCCEEDED(hr) ? delivered_ : dropped_);
+        return S_OK;
+    }
+    BYTE *data = nullptr;
+    if (FAILED(sample->GetPointer(&data)) || !data)
+        return E_FAIL;
+    if (sample->GetActualDataLength() < long(format_.bytes()))
+        return S_FALSE;
+    const REFERENCE_TIME span = duration();
+    pipeline_->push(View(data, std::size_t(format_.bytes())),
+                    [&](const frc::Slot &slot, View frame) {
+                        if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
+                            ++dropped_;
+                        else
+                            ++delivered_;
+                    });
+    return S_OK;
+}
+
+HRESULT Filter::onEndOfStream() {
+    if (pipeline_ && enabled_ && !flushing_) {
+        const REFERENCE_TIME span = duration();
+        pipeline_->end([&](const frc::Slot &slot, View frame) {
+            if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
+                ++dropped_;
+            else
+                ++delivered_;
+        });
+    }
+    IPin *peer = output_->peer();
+    return peer ? peer->EndOfStream() : S_OK;
+}
+
+void Filter::onFlush(bool begin) {
+    flushing_ = begin;
+    if (pipeline_)
+        pipeline_->reset();
+}
+
+void Filter::onNewSegment() {
+    if (pipeline_)
+        pipeline_->reset();
+}
+
+HRESULT Filter::Stop() {
+    state_ = State_Stopped;
+    if (pipeline_)
+        pipeline_->reset();
+    if (output_)
+        output_->endStream();
+    return S_OK;
+}
+
+HRESULT Filter::Pause() {
+    state_ = State_Paused;
+    if (output_)
+        output_->beginStream();
+    return S_OK;
+}
+
+HRESULT Filter::Run(REFERENCE_TIME) {
+    state_ = State_Running;
+    if (output_)
+        output_->beginStream();
+    return S_OK;
+}
+
+HRESULT Filter::GetState(DWORD, FILTER_STATE *state) {
+    if (!state)
+        return E_POINTER;
+    *state = state_;
+    return S_OK;
+}
+
+HRESULT Filter::SetSyncSource(IReferenceClock *clock) {
+    if (clock)
+        clock->AddRef();
+    if (clock_)
+        clock_->Release();
+    clock_ = clock;
+    return S_OK;
+}
+
+HRESULT Filter::GetSyncSource(IReferenceClock **clock) {
+    if (!clock)
+        return E_POINTER;
+    *clock = clock_;
+    if (clock_)
+        clock_->AddRef();
+    return S_OK;
+}
+
+class PinEnum final : public IEnumPins {
+    std::atomic<ULONG> refs_{1};
+    Filter *owner_;
+    ULONG next_ = 0;
+    ~PinEnum() { owner_->Release(); }
+
+  public:
+    explicit PinEnum(Filter *owner) : owner_(owner) { owner_->AddRef(); }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IEnumPins)
+            return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG count, IPin **pins, ULONG *fetched) override {
+        if (!pins)
+            return E_POINTER;
+        ULONG done = 0;
+        while (done < count) {
+            if (next_ == 0)
+                pins[done] = owner_->input();
+            else if (next_ == 1)
+                pins[done] = owner_->output();
+            else
+                break;
+            pins[done]->AddRef();
+            ++done;
+            ++next_;
+        }
+        if (fetched)
+            *fetched = done;
+        return done == count ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
+        next_ = next_ + count < 2 ? next_ + count : 2;
+        return next_ < 2 || count == 0 ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        next_ = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumPins **out) override {
+        if (!out)
+            return E_POINTER;
+        auto *copy = new (std::nothrow) PinEnum(owner_);
+        if (!copy)
+            return E_OUTOFMEMORY;
+        copy->next_ = next_;
+        *out = copy;
+        return S_OK;
+    }
+};
+
+HRESULT Filter::EnumPins(IEnumPins **out) {
+    if (!out)
+        return E_POINTER;
+    *out = new (std::nothrow) PinEnum(this);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT Filter::FindPin(LPCWSTR id, IPin **pin) {
+    if (!id || !pin)
+        return E_POINTER;
+    *pin = nullptr;
+    if (!wcscmp(id, pinIn))
+        *pin = input_;
+    else if (!wcscmp(id, pinOut))
+        *pin = output_;
+    if (!*pin)
+        return VFW_E_NOT_FOUND;
+    (*pin)->AddRef();
+    return S_OK;
+}
+
+HRESULT Filter::QueryFilterInfo(FILTER_INFO *info) {
+    if (!info)
+        return E_POINTER;
+    info->pGraph = graph_;
+    if (graph_)
+        graph_->AddRef();
+    StringCchCopyW(info->achName, 128, filterName);
+    return S_OK;
+}
+
+HRESULT Filter::JoinFilterGraph(IFilterGraph *graph, LPCWSTR) {
+    if (graph)
+        graph->AddRef();
+    if (graph_)
+        graph_->Release();
+    graph_ = graph;
+    return S_OK;
+}
+} // namespace
+
+namespace pfvr {
+HRESULT createFilter(REFIID iid, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    Filter *filter = nullptr;
+    try {
+        filter = new Filter;
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    const HRESULT hr = filter->QueryInterface(iid, out);
+    filter->Release();
+    return hr;
+}
+
+long liveObjects() {
+    return live.load();
+}
+} // namespace pfvr

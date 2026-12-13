@@ -4,6 +4,18 @@
 
 插帧的接入点已经单独决策：后续走独立 DirectShow 变换滤镜，本适配器保持只读诊断定位。见 [v0.4 计划](plan-v0.4.md) 的 D1 决策。
 
+## 独立的帧率转换滤镜
+
+`PolarisFlowFRC.ax` 是真正插帧的位置，放在解码器和 MPC-VR 之间。构建方式：
+
+```powershell
+cmake -S . -B build-frc -G "Visual Studio 18 2026" -A x64 -DPF_FRC=ON
+cmake --build build-frc --config Release --parallel
+ctest --test-dir build-frc -C Release --output-on-failure
+```
+
+滤镜默认透传，安装后不会改变播放结果。设置 `POLARISFLOW_FRC=1` 再启动播放器才会插帧；首版只接受系统内存中的逐行 NV12，其它格式一律透传。注册与取消注册沿用 `.ax` 的方式，但使用独立 CLSID 和 `MERIT_DO_NOT_USE`，需要显式选择，不会顶替现有渲染器。真实播放器插入、DXVA2/D3D11 分配器和属性页仍待验证。
+
 ## 已安装 x64 MPC Video Renderer 时
 
 如果已拿到预览包，解压到固定目录，跳到第二段命令。自行编译需要 Git、CMake 3.21+、Visual Studio 2022 C++ 桌面开发工具及 Windows SDK。用 Python 3.10+ 运行额外的源码检查。

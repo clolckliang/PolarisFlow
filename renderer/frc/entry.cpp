@@ -1,0 +1,157 @@
+// COM entry points for PolarisFlowFRC.ax. Registration never overwrites another copy.
+#include "frc/filter.hpp"
+#include "ids.hpp"
+#include <atomic>
+#include <dshow.h>
+#include <new>
+#include <strsafe.h>
+
+namespace {
+HMODULE module = nullptr;
+std::atomic<long> servers{0};
+
+class Factory final : public IClassFactory {
+    std::atomic<ULONG> refs_{1};
+    ~Factory() { --servers; }
+
+  public:
+    Factory() { ++servers; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IClassFactory)
+            return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs_;
+        if (!left)
+            delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID iid, void **out) override {
+        if (outer)
+            return CLASS_E_NOAGGREGATION;
+        return pfvr::createFilter(iid, out);
+    }
+    HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
+        if (lock)
+            ++servers;
+        else
+            --servers;
+        return S_OK;
+    }
+};
+
+HRESULT classPath(wchar_t *path, DWORD size) {
+    const DWORD count = GetModuleFileNameW(module, path, size);
+    return count && count < size ? S_OK : HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME);
+}
+
+HRESULT registerClass(bool install) {
+    wchar_t key[96] = L"CLSID\\";
+    if (!StringFromGUID2(pfvr::frcId, key + 6, 40))
+        return E_FAIL;
+    if (!install)
+        return HRESULT_FROM_WIN32(RegDeleteTreeW(HKEY_CLASSES_ROOT, key));
+    wchar_t path[MAX_PATH];
+    HRESULT hr = classPath(path, MAX_PATH);
+    if (FAILED(hr))
+        return hr;
+    StringCchCatW(key, 96, L"\\InprocServer32");
+    HKEY h = nullptr;
+    LONG code =
+        RegCreateKeyExW(HKEY_CLASSES_ROOT, key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &h, nullptr);
+    if (code != ERROR_SUCCESS)
+        return HRESULT_FROM_WIN32(code);
+    const DWORD bytes = DWORD((wcslen(path) + 1) * sizeof(wchar_t));
+    code = RegSetValueExW(h, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE *>(path), bytes);
+    if (code == ERROR_SUCCESS)
+        code = RegSetValueExW(h, L"ThreadingModel", 0, REG_SZ,
+                              reinterpret_cast<const BYTE *>(L"Both"), sizeof(L"Both"));
+    RegCloseKey(h);
+    return HRESULT_FROM_WIN32(code);
+}
+
+HRESULT registerFilter(bool install) {
+    IFilterMapper2 *mapper = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IFilterMapper2, reinterpret_cast<void **>(&mapper));
+    if (FAILED(hr))
+        return hr;
+    if (install) {
+        REGPINTYPES types{&MEDIATYPE_Video, &MEDIASUBTYPE_NV12};
+        REGFILTERPINS2 pins[2]{};
+        pins[0].cInstances = 1;
+        pins[0].nMediaTypes = 1;
+        pins[0].lpMediaType = &types;
+        pins[1].dwFlags = REG_PINFLAG_B_OUTPUT;
+        pins[1].cInstances = 1;
+        pins[1].nMediaTypes = 1;
+        pins[1].lpMediaType = &types;
+        REGFILTER2 filter{};
+        filter.dwVersion = 2;
+        filter.dwMerit = MERIT_DO_NOT_USE;
+        filter.cPins2 = 2;
+        filter.rgPins2 = pins;
+        hr = mapper->RegisterFilter(pfvr::frcId, L"PolarisFlow FRC", nullptr,
+                                    &CLSID_LegacyAmFilterCategory, nullptr, &filter);
+    } else {
+        hr = mapper->UnregisterFilter(&CLSID_LegacyAmFilterCategory, nullptr, pfvr::frcId);
+        if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+            hr = S_OK;
+    }
+    mapper->Release();
+    return hr;
+}
+} // namespace
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH)
+        module = instance;
+    return TRUE;
+}
+
+STDAPI DllCanUnloadNow() {
+    return (pfvr::liveObjects() || servers.load()) ? S_FALSE : S_OK;
+}
+
+STDAPI DllGetClassObject(REFCLSID cls, REFIID iid, void **out) {
+    if (!out)
+        return E_POINTER;
+    *out = nullptr;
+    if (cls != pfvr::frcId)
+        return CLASS_E_CLASSNOTAVAILABLE;
+    auto *factory = new (std::nothrow) Factory;
+    if (!factory)
+        return E_OUTOFMEMORY;
+    const HRESULT hr = factory->QueryInterface(iid, out);
+    factory->Release();
+    return hr;
+}
+
+STDAPI DllRegisterServer() {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hr = registerClass(true);
+    if (SUCCEEDED(hr))
+        hr = registerFilter(true);
+    if (FAILED(hr))
+        registerClass(false);
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    return hr;
+}
+
+STDAPI DllUnregisterServer() {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hr = registerFilter(false);
+    if (SUCCEEDED(hr))
+        hr = registerClass(false);
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    return hr;
+}

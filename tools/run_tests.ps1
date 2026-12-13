@@ -4,13 +4,15 @@
 #   .\tools\run_tests.ps1 -SkipBuild      # 只跑测试
 #   .\tools\run_tests.ps1 -Nvidia         # 额外用第二块 GPU（NVIDIA ICD）跑 gpu-parity 和 bench
 #   .\tools\run_tests.ps1 -Quality        # 额外跑 tools/compare_mvu.py（需要 numpy，可选 VapourSynth）
+#   .\tools\run_tests.ps1 -Filter         # 额外构建并测试 DirectShow 插帧滤镜（无需 GPU）
 #
 # 说明：需要 Vulkan SDK 才能构建 build-vk；没有则只做 CPU。CTest 的临时目录会指到
 # build-vk/.ctest-tmp，避免只读或受限的 %TEMP% 影响 cli / edition-overlay。
 param(
     [switch]$SkipBuild,
     [switch]$Nvidia,
-    [switch]$Quality
+    [switch]$Quality,
+    [switch]$Filter
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,6 +98,13 @@ try {
             & $cmake --build build-vk --config Release --parallel
             if ($LASTEXITCODE -ne 0) { throw 'Vulkan 构建失败' }
         }
+
+        if ($Filter) {
+            Write-Host "`n== 构建 DirectShow 插帧滤镜 =="
+            & $cmake -S . -B build-frc -G $generator -A x64 -DPF_FRC=ON
+            & $cmake --build build-frc --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { throw '滤镜构建失败' }
+        }
     }
 
     Write-Host "`n== CTest: CPU =="
@@ -105,6 +114,12 @@ try {
     if (Test-Path (Join-Path $repo 'build-vk\CMakeCache.txt')) {
         Write-Host "`n== CTest: Vulkan + MPC-VR =="
         & $ctest --test-dir build-vk -C Release --output-on-failure
+        if ($LASTEXITCODE -ne 0) { $failed = $true }
+    }
+
+    if ($Filter -and (Test-Path (Join-Path $repo 'build-frc\CMakeCache.txt'))) {
+        Write-Host "`n== CTest: DirectShow 插帧滤镜 =="
+        & $ctest --test-dir build-frc -C Release --output-on-failure
         if ($LASTEXITCODE -ne 0) { $failed = $true }
     }
 

@@ -97,6 +97,20 @@ C 不成立的原因看代码即可确认：[host.cpp](../renderer/host.cpp) 只
 
 风险：分配器协商（尤其解码器输出 DXVA2 表面时）、渲染器对不均匀时间戳的容忍度、滤镜注册与播放器自动插入的意愿。
 
+### 骨架落地（2026-12-13）
+
+| 文件 | 作用 |
+| --- | --- |
+| `renderer/frc/schedule.cpp` | 把输入帧号展开成输出槽位：相位、目标时间轴上的 100 ns 时间戳、片尾保持 |
+| `renderer/frc/pipeline.cpp` | 流式包装 `Pair`：缓存上一帧、按槽位合成、逐字节复制相位 0 |
+| `renderer/frc/filter.cpp` | DirectShow 变换滤镜：NV12 引脚、分配器协商、flush/seek、透传回退 |
+| `renderer/frc/entry.cpp` | COM 导出与注册（自用 CLSID，`MERIT_DO_NOT_USE`） |
+| `tests/filter_graph.cpp` | 无 GPU 的图级测试：时间戳、相位、reset、片尾、透传、COM 表面、DLL 导出 |
+
+已验：24 → 60 输出 60 帧且时间戳间隔 166666/166667；`24000/1001 → 60000/1001` 间隔 166833/166834；30 → 60 中点为 0.5；reset 后不残留；3 帧输入产出 8 帧且后两帧保持末帧；透传时时间戳与输入一致；`.ax` 四个导出可被独立加载并创建滤镜。
+
+未验：真实播放器插入、DXVA2/D3D11 分配器、属性页、音频同步。默认透传，只有 `POLARISFLOW_FRC=1` 才插帧，避免首次实播把画面改坏。
+
 ## P2 D3D11 / Vulkan 零拷贝
 
 目标：去掉每帧的 H2D/D2H 整帧拷贝。

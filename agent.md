@@ -19,6 +19,7 @@
 | Vulkan 资源与着色器 | [主机端](src/vulkan.cpp)、[计算端](shaders/sad.comp) | 布局、同步、资源寿命及 CPU 对照 |
 | 切镜、置信度和合成 | [Pair](src/flow.cpp)、[投影](src/synthesis.cpp)、[共享内核](shaders/warp.inc) | 静止、平移、遮挡、UV 顺序和留出帧画质 |
 | 渲染器接入 | [host.cpp](renderer/host.cpp)、[prepare.py](renderer/prepare.py)、[probe.hpp](renderer/probe.hpp) | 不改子模块工作树和已安装 MPC-VR 的 CLSID。默认不采集时间戳，不注入帧 |
+| 插帧滤镜 | [frc/](renderer/frc/)、[filter_graph.cpp](tests/filter_graph.cpp) | 开启 `PF_FRC`，跑 `filter-graph` 与 `filter-dll`；默认透传，只有 `POLARISFLOW_FRC=1` 才插帧，输入必须逐行 NV12 |
 | Windows 视频能力 | [pf-probe](apps/d3d11_probe.c) | 区分枚举成功、创建成功和实际处理成功 |
 | 工程与命令行 | [CMake](CMakeLists.txt)、[cli.py](tests/cli.py)、[自动构建](.github/workflows/build.yml) | 默认 CPU 路径、可选依赖、输入输出保护 |
 

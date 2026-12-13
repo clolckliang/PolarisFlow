@@ -65,3 +65,12 @@ option(PF_MPCVR "Build the Windows x64 MPC-VR adapter and Edition integration te
 if(PF_MPCVR)
   add_subdirectory(renderer)
 endif()
+
+option(PF_FRC "Build the standalone DirectShow frame interpolation filter and its tests" OFF)
+if(PF_FRC)
+  if(WIN32)
+    add_subdirectory(renderer/frc)
+  else()
+    message(FATAL_ERROR "PF_FRC requires DirectShow and a Windows build")
+  endif()
+endif()
