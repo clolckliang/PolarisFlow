@@ -235,6 +235,26 @@ int main() {
     if (counters.framesOut == 0)
         std::puts("note: MPC-VR rejects samples while it is not running");
 
+    // OSD-01: the renderer build exposes the versioned snapshot too.
+    pfvr::IFrcSnapshot *snapshot = nullptr;
+    check(filter->QueryInterface(pfvr::frcSnapshotId, reinterpret_cast<void **>(&snapshot)),
+          "renderer snapshot interface");
+    require(snapshot != nullptr, "renderer snapshot interface available");
+    pfvr::FrcSnapshotV1 data{};
+    data.size = 0;
+    const HRESULT snapshotHr = snapshot->Read(&data);
+    snapshot->Release();
+    check(snapshotHr, "read renderer snapshot");
+    require(data.version == 1, "snapshot version is 1");
+    require((data.valid & pfvr::frcValidCounters) != 0, "snapshot counters valid");
+    require((data.valid & pfvr::frcValidPath) != 0, "snapshot path valid");
+    require(data.path == pfvr::frcPathInterpolated, "renderer reports interpolation");
+    require(data.framesIn == 12, "renderer snapshot sees all frames");
+    require((data.valid & pfvr::frcValidAudioVideo) == 0, "audio/video offset stays unknown");
+    std::printf("snapshot path=%u bits=%u drawn=%llu late_samples=%llu\n", data.path, data.bits,
+                static_cast<unsigned long long>(data.framesDrawn),
+                static_cast<unsigned long long>(data.lateSamples));
+
     memory->Release();
     first->Release();
     filter->Release();

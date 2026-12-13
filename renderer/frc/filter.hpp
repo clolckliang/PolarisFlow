@@ -21,6 +21,57 @@ struct IFrcStatus : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Read(FrcCounters *out) = 0;
 };
 
+// Versioned snapshot for the OSD/diagnostics work. The legacy IFrcStatus ABI
+// above stays untouched; this interface is additive and always reports the
+// units and which fields are actually measured.
+enum FrcSnapshotValid : std::uint32_t {
+    frcValidCounters = 1u << 0,
+    frcValidPath = 1u << 1,
+    frcValidRates = 1u << 2,
+    frcValidLate = 1u << 3,
+    frcValidRenderer = 1u << 4,
+    frcValidAudioVideo = 1u << 5, // production playback cannot measure this
+};
+enum FrcPath : std::uint32_t {
+    frcPathUnknown = 0,
+    frcPathPassthrough = 1,
+    frcPathInterpolated = 2,
+    frcPathTenBitPassthrough = 3,
+};
+// All times are microseconds unless the field says otherwise. Unknown fields
+// are covered by frcValid* bits so the UI can print "-" instead of zero.
+struct FrcSnapshotV1 {
+    std::uint32_t size = sizeof(FrcSnapshotV1);
+    std::uint32_t version = 1;
+    std::uint32_t valid = 0;
+    std::uint32_t path = frcPathUnknown;
+    std::uint32_t bits = 0;
+    std::uint32_t reserved0 = 0;
+    std::uint64_t sampleQpc100ns = 0;
+    std::uint64_t framesIn = 0;
+    std::uint64_t framesOut = 0;
+    std::uint64_t rejected = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t cancelled = 0;
+    std::uint64_t framesDrawn = 0;
+    std::uint64_t framesDroppedInRenderer = 0;
+    std::int64_t jitterMs = 0;
+    std::int64_t syncOffsetMs = 0;
+    std::int64_t lateLastUs = 0;
+    std::int64_t lateMaxUs = 0;
+    std::uint64_t lateSamples = 0;
+    std::int64_t audioVideoUs = 0;
+    std::uint32_t sourceNum = 0, sourceDen = 1;
+    std::uint32_t targetNum = 0, targetDen = 1;
+    std::uint32_t reserved[6] = {};
+};
+inline constexpr GUID frcSnapshotId = {
+    0x5e2b8d31, 0x7a44, 0x4c19, {0x9f, 0x62, 0x18, 0xd4, 0x7b, 0x03, 0xa6, 0x51}};
+struct IFrcSnapshot : IUnknown {
+    // Set size/version in the buffer; Read fills at most size bytes.
+    virtual HRESULT STDMETHODCALLTYPE Read(FrcSnapshotV1 *out) = 0;
+};
+
 // Creates the frame interpolation filter. The caller owns the returned reference.
 HRESULT createFilter(REFIID iid, void **out);
 // Creates the read-only property page. The caller owns the returned reference.

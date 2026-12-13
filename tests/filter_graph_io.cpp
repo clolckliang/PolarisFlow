@@ -985,7 +985,7 @@ struct Harness {
     IMemInputPin *memory = nullptr;
     UpstreamPin upstream;
 
-    Harness() {
+    Harness(const GUID &subtype = MEDIASUBTYPE_NV12, int bpp = 1) : bpp_(bpp) {
         check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
                                reinterpret_cast<void **>(&graph)),
               "harness graph");
@@ -996,7 +996,7 @@ struct Harness {
         check(graph->AddFilter(filter, L"frc"), "add harness filter");
         check(graph->AddFilter(sink, L"sink"), "add harness sink");
         VIDEOINFOHEADER header{};
-        AM_MEDIA_TYPE type = mediaType(header);
+        AM_MEDIA_TYPE type = mediaType(header, 416667, 0, subtype, bpp);
         check(filter->FindPin(L"Output", &output), "harness output pin");
         check(filter->FindPin(L"Input", &input), "harness input pin");
         check(sink->FindPin(L"In", &sinkPin), "harness sink pin");
@@ -1022,7 +1022,7 @@ struct Harness {
     }
     HRESULT push(Byte value, REFERENCE_TIME start, bool hasTime = true) {
         auto *sample = new Sample;
-        sample->buffer = flatFrame(value);
+        sample->buffer = bpp_ == 1 ? flatFrame(value) : wideFrame(value);
         sample->actual = long(sample->buffer.size());
         sample->hasTime = hasTime;
         sample->start = start;
@@ -1041,6 +1041,21 @@ struct Harness {
         }
         return out;
     }
+
+    pfvr::FrcSnapshotV1 snapshot() {
+        pfvr::FrcSnapshotV1 out{};
+        out.size = 0;
+        pfvr::IFrcSnapshot *snapshot = nullptr;
+        if (SUCCEEDED(filter->QueryInterface(pfvr::frcSnapshotId,
+                                             reinterpret_cast<void **>(&snapshot))) &&
+            snapshot) {
+            snapshot->Read(&out);
+            snapshot->Release();
+        }
+        return out;
+    }
+
+    int bpp_ = 1;
 };
 
 // A sink blocked inside Receive must not deadlock BeginFlush, and no stale
@@ -1265,6 +1280,52 @@ void eosAfterRejection() {
     check(h.input->EndOfStream(), "eos after a rejection");
     require(h.recorder.records.size() == records, "EOS does not deliver after a rejection");
 }
+
+// OSD-01: versioned snapshot with validity bits, path and rates.
+void snapshotApi() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    {
+        Harness h;
+        h.push(64, 0);
+        h.push(64, 416667);
+        const auto snapshot = h.snapshot();
+        require(snapshot.version == 1 && snapshot.size == sizeof(pfvr::FrcSnapshotV1),
+                "snapshot header");
+        require((snapshot.valid & pfvr::frcValidCounters) != 0, "counters are valid");
+        require((snapshot.valid & pfvr::frcValidPath) != 0, "path is valid");
+        require(snapshot.path == pfvr::frcPathInterpolated, "interpolated path reported");
+        require(snapshot.bits == 8, "8-bit depth reported");
+        require(snapshot.framesIn >= 2 && snapshot.framesOut >= 1, "counters populated");
+        require(snapshot.sourceNum > 0 && snapshot.targetNum > 0, "rates populated");
+
+        pfvr::IFrcSnapshot *iface = nullptr;
+        check(h.filter->QueryInterface(pfvr::frcSnapshotId, reinterpret_cast<void **>(&iface)),
+              "snapshot interface");
+        pfvr::FrcSnapshotV1 tiny{};
+        tiny.size = 8;
+        require(iface->Read(&tiny) == E_INVALIDARG, "small snapshot buffer rejected");
+        iface->Release();
+    }
+    {
+        Harness h(pfvr::subtypeP010, 2);
+        h.push(64, 0);
+        h.push(64, 416667);
+        const auto snapshot = h.snapshot();
+        require(snapshot.path == pfvr::frcPathTenBitPassthrough,
+                "10-bit input reports passthrough");
+        require(snapshot.bits == 10, "10-bit depth reported");
+    }
+    _putenv_s("POLARISFLOW_FRC", "0");
+    {
+        Harness h;
+        h.push(64, 0);
+        h.push(64, 416667);
+        const auto snapshot = h.snapshot();
+        require(snapshot.path == pfvr::frcPathPassthrough, "disabled filter reports passthrough");
+    }
+    _putenv_s("POLARISFLOW_FRC", "1");
+}
 } // namespace
 
 int main() {
@@ -1284,6 +1345,7 @@ int main() {
     variableIntervalsFallback();
     missingStampInsideSegment();
     eosAfterRejection();
+    snapshotApi();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <amvideo.h>
 #include <dvdmedia.h>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,9 @@ struct IExFilterConfigLike : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Flt_GetBin(LPCSTR, LPVOID *, unsigned *) = 0;
     virtual HRESULT STDMETHODCALLTYPE Flt_SetBool(LPCSTR, bool) = 0;
 };
+
+constexpr GUID iidQualProp = {
+    0x1bd0ecb0, 0xf8e2, 0x11ce, {0xaa, 0xc6, 0x00, 0x20, 0xaf, 0x0b, 0x99, 0xa3}};
 
 // Players look external filters up by pin name; "In"/"Out" is what ffdshow and
 // most transform filters use, and PotPlayer appears to expect it.
@@ -643,7 +647,7 @@ class OutputPin final : public PinBase {
     bool deliveryLogged_ = false;
 };
 
-class Filter final : public IBaseFilter {
+class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
   public:
     Filter();
     ~Filter();
@@ -681,6 +685,7 @@ class Filter final : public IBaseFilter {
             *info = nullptr;
         return E_NOTIMPL;
     }
+    HRESULT STDMETHODCALLTYPE Read(pfvr::FrcSnapshotV1 *out) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -818,6 +823,8 @@ class Filter final : public IBaseFilter {
     std::mutex pipelineLock_;
     HANDLE wake_ = nullptr;
     std::atomic<std::uint64_t> rejected_{0}, failedFrames_{0}, cancelled_{0};
+    std::atomic<std::int64_t> lateLastUs_{0}, lateMaxUs_{0};
+    std::atomic<std::uint64_t> lateSamples_{0};
     bool enabled_ = false;
     std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
     unsigned traceId_ = 0;
@@ -1607,6 +1614,11 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         *out = static_cast<pfvr::IFrcStatus *>(new (std::nothrow) Status(this));
         return *out ? S_OK : E_OUTOFMEMORY;
     }
+    if (iid == pfvr::frcSnapshotId) {
+        *out = static_cast<pfvr::IFrcSnapshot *>(this);
+        AddRef();
+        return S_OK;
+    }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
 #ifdef PF_RENDERER_MODE
@@ -1625,6 +1637,78 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
 #endif
     *out = static_cast<IBaseFilter *>(this);
     AddRef();
+    return S_OK;
+}
+
+HRESULT Filter::Read(pfvr::FrcSnapshotV1 *out) {
+    if (!out)
+        return E_POINTER;
+    const std::uint32_t requested = out->size;
+    if (requested != 0 && requested < sizeof(pfvr::FrcSnapshotV1))
+        return E_INVALIDARG;
+
+    pfvr::FrcSnapshotV1 snapshot{};
+    snapshot.size = sizeof(pfvr::FrcSnapshotV1);
+    snapshot.version = 1;
+    snapshot.valid = pfvr::frcValidCounters;
+    snapshot.framesIn = framesIn_.load();
+    snapshot.framesOut = framesOut_.load();
+    snapshot.rejected = rejected_.load();
+    snapshot.failed = failedFrames_.load();
+    snapshot.cancelled = cancelled_.load();
+    if (lateSamples_.load()) {
+        snapshot.valid |= pfvr::frcValidLate;
+        snapshot.lateLastUs = lateLastUs_.load();
+        snapshot.lateMaxUs = lateMaxUs_.load();
+        snapshot.lateSamples = lateSamples_.load();
+    }
+    {
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (format_.valid) {
+            snapshot.valid |= pfvr::frcValidPath | pfvr::frcValidRates;
+            snapshot.bits = static_cast<std::uint32_t>(format_.bits);
+            snapshot.path = format_.bytesPerSample > 1 ? pfvr::frcPathTenBitPassthrough
+                            : (enabled_ ? pfvr::frcPathInterpolated : pfvr::frcPathPassthrough);
+            snapshot.sourceNum = static_cast<std::uint32_t>(source_.num);
+            snapshot.sourceDen = static_cast<std::uint32_t>(source_.den);
+            snapshot.targetNum = static_cast<std::uint32_t>(target_.num);
+            snapshot.targetDen = static_cast<std::uint32_t>(target_.den);
+        }
+    }
+#ifdef PF_RENDERER_MODE
+    if (inner_) {
+        IQualProp *quality = nullptr;
+        if (SUCCEEDED(inner_->QueryInterface(iidQualProp,
+                                             reinterpret_cast<void **>(&quality))) &&
+            quality) {
+            int value = 0;
+            if (SUCCEEDED(quality->get_FramesDrawn(&value))) {
+                snapshot.framesDrawn = static_cast<std::uint64_t>(value > 0 ? value : 0);
+                snapshot.valid |= pfvr::frcValidRenderer;
+            }
+            if (SUCCEEDED(quality->get_FramesDroppedInRenderer(&value)) && value > 0)
+                snapshot.framesDroppedInRenderer = static_cast<std::uint64_t>(value);
+            if (SUCCEEDED(quality->get_Jitter(&value)))
+                snapshot.jitterMs = value;
+            if (SUCCEEDED(quality->get_AvgSyncOffset(&value)))
+                snapshot.syncOffsetMs = value;
+            quality->Release();
+        }
+    }
+#endif
+    LARGE_INTEGER counter{}, frequency{};
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    snapshot.sampleQpc100ns =
+        frequency.QuadPart
+            ? static_cast<std::uint64_t>(counter.QuadPart) * 10000000ull /
+                  static_cast<std::uint64_t>(frequency.QuadPart)
+            : 0;
+
+    const std::size_t bytes = requested ? requested : sizeof(snapshot);
+    const std::size_t copy = std::min(bytes, sizeof(snapshot));
+    std::memcpy(out, &snapshot, copy);
+    out->size = static_cast<std::uint32_t>(copy);
     return S_OK;
 }
 
@@ -1855,8 +1939,16 @@ void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
         REFERENCE_TIME now = 0;
         clock_->GetTime(&now);
         trace().add(tracePace, traceId_, media, due, (now - began) / 10000);
-        if (scheduled)
+        if (scheduled) {
             trace().add(traceLate, traceId_, media, due, (now - due) / 10000);
+            const std::int64_t lateUs = (now - due) / 10;
+            lateLastUs_ = lateUs;
+            auto previous = lateMaxUs_.load();
+            while (lateUs > previous &&
+                   !lateMaxUs_.compare_exchange_weak(previous, lateUs)) {
+            }
+            ++lateSamples_;
+        }
     };
     for (;;) {
         if (!pacing_.load() || state_ != State_Running || cancelled(gen)) {
