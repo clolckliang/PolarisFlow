@@ -109,4 +109,5 @@
 - 属性页读取 `IFrcSnapshot` 并追加四行摘要；`pf-preview` 在窗口底部保留 56 px 状态条，用 GDI 绘制同样四行。
 - 测试：`snapshotApi` 与 `filter_renderer` 覆盖 v2 字段；全套 9/9。
 - **分层浮层**：`renderer/frc/overlay.hpp` 的 `OsdOverlay`（分层、点击穿透、不抢焦点、跟随 owner），预览 `--overlay` 播放正常；`--overlay-selftest` 全部检查 PASS。
+- **渲染器接入**：`POLARISFLOW_OSD=1` 启动专用 OSD 线程；owner/偏移来自内层 `IVideoWindow`/`IBasicVideo`，500 ms 节流更新，F2（`POLARISFLOW_OSD_HOTKEY` 可改）切换，`Stop` 隐藏、析构 join。`filter_renderer` 已验证窗口样式、不抢焦点与销毁；9/9。
 - **未完成**：挂到 PotPlayer 视频窗口（owner 生命周期/全屏/DPI）、字幕避让、跨屏与不可用回退；当前桌面会话下屏幕抓取挂起，截图验收待可交互桌面。

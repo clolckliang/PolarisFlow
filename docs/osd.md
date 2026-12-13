@@ -56,4 +56,6 @@ OSD-01 只提供数据；不改变渲染、不引入图形依赖。
 - 自动测试：`snapshotApi`（v2 字段、路径、后端、半径、过小 buffer）与 `filter_renderer`（渲染器路径/分辨率/后端）通过，全套 9/9。
 - **分层浮层（已实现并自检）**：`renderer/frc/overlay.hpp` 提供 `OsdOverlay`：`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，`WM_NCHITTEST` 返回 `HTTRANSPARENT`，`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，跟随 owner 客户端左上角。
 - 预览工具新增 `--overlay`（播放时在视频窗口上显示同一四行）与 `--overlay-selftest`。自检输出：`layered=1 transparent=1 noactivate=1 stoleFocus=0 clickThrough=1`，判定 PASS；`--overlay` 播放 6 s 正常结束。
-- **未完成**：把 `OsdOverlay` 挂到 PotPlayer 的视频窗口（需要处理 owner 生命周期、全屏模式与 DPI）、字幕避让、跨屏与不可用回退；当前环境屏幕抓取仍挂起，截图验收留待可交互桌面。
+- **渲染器接入（已实现）**：`POLARISFLOW_OSD=1` 时 `Filter::configure` 启动 `OsdThread`（专用线程创建/销毁窗口、处理热键）。owner 取内层 `IVideoWindow::get_Owner`，左上角偏移取 `IBasicVideo::GetDestinationPosition`；每次交付节流 500 ms 推送快照，`Stop` 隐藏、析构 `join` 线程。默认热键 **F2**，可用 `POLARISFLOW_OSD_HOTKEY=<虚拟键码>` 覆盖（如 `113` 为 F2）。
+- **测试**：`filter_renderer` 设置 `POLARISFLOW_OSD=1`，验证浮层窗口存在、`WS_EX_LAYERED/TRANSPARENT/NOACTIVATE`、不抢焦点，并在 `Stop` + `Release` 后确认窗口销毁；全套 9/9。
+- **未完成**：真实 PotPlayer 下的全屏模式、DPI 缩放、字幕避让与不可用回退；当前环境屏幕抓取仍挂起，截图验收留待可交互桌面。

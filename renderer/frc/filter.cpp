@@ -4,6 +4,7 @@
 #include "frc/pipeline.hpp"
 #include "frc/timing.hpp"
 #include "frc/osd.hpp"
+#include "frc/osd_thread.hpp"
 #include "ids.hpp"
 #include "polaris/flow.hpp"
 #ifdef PF_VULKAN
@@ -708,6 +709,7 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
     void pace(REFERENCE_TIME media, std::uint64_t gen);
     void ensureDestination();
     void applyInnerOptions();
+    void updateOsd();
 #endif
     bool cancelled(std::uint64_t gen) const {
         return flushing_.load() || generation_.load() != gen;
@@ -726,6 +728,9 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
             break;
         case SinkResult::Cancelled: ++cancelled_; break;
         }
+#ifdef PF_RENDERER_MODE
+        updateOsd();
+#endif
     }
     bool enabled() const { return enabled_; }
     bool innerInGraph() const {
@@ -812,6 +817,9 @@ class Filter final : public IBaseFilter, public pfvr::IFrcSnapshot {
     IVideoWindow *innerWindow_ = nullptr;
     int destWidth_ = 0;
     int destHeight_ = 0;
+    std::unique_ptr<pfvr::OsdThread> osd_;
+    bool osdEnabled_ = false;
+    std::atomic<std::int64_t> osdLastMs_{0};
 #endif
     Rate source_{24, 1}, target_{60, 1};
     int radius_ = 6;
@@ -1355,6 +1363,12 @@ Filter::Filter() {
 }
 
 Filter::~Filter() {
+#ifdef PF_RENDERER_MODE
+    if (osd_) {
+        osd_->stop();
+        osd_.reset();
+    }
+#endif
     if (wake_)
         CloseHandle(wake_);
     pipeline_.reset();
@@ -1809,6 +1823,18 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
 #else
     autoWire();
 #endif
+#ifdef PF_RENDERER_MODE
+    if (const char *osd = std::getenv("POLARISFLOW_OSD"); osd && *osd && *osd != '0') {
+        osd_ = std::make_unique<pfvr::OsdThread>();
+        osdEnabled_ = osd_->start(GetModuleHandleW(nullptr));
+        if (osdEnabled_)
+            noteEvent(L"osd: overlay thread started");
+        else {
+            osd_.reset();
+            noteEvent(L"osd: overlay thread failed");
+        }
+    }
+#endif
     return S_OK;
 }
 
@@ -1942,6 +1968,39 @@ void Filter::forwardState(FILTER_STATE state) {
 // A renderer presents in real time. MPC-VR is not in the player's graph, so
 // nothing else blocks the decoder; without this wait the whole chain runs at
 // full speed and the video looks fast-forwarded.
+void Filter::updateOsd() {
+    if (!osdEnabled_ || !osd_)
+        return;
+    LARGE_INTEGER now{}, frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    const std::int64_t milliseconds =
+        frequency.QuadPart ? now.QuadPart * 1000 / frequency.QuadPart : 0;
+    const std::int64_t last = osdLastMs_.load();
+    if (last && milliseconds - last < 500)
+        return;
+    osdLastMs_ = milliseconds;
+
+    OAHWND ownerHandle = 0;
+    if (!innerWindow_ || FAILED(innerWindow_->get_Owner(&ownerHandle)) || !ownerHandle)
+        return;
+    POINT offset{0, 0};
+    long left = 0, top = 0, width = 0, height = 0;
+    if (innerBasic_ &&
+        SUCCEEDED(innerBasic_->GetDestinationPosition(&left, &top, &width, &height))) {
+        offset.x = left;
+        offset.y = top;
+    }
+    pfvr::FrcSnapshotV1 snapshot{};
+    snapshot.size = 0;
+    Read(&snapshot);
+    pfvr::FrcCounters data{};
+    counters(data);
+    pfvr::OsdText text{};
+    pfvr::formatOsd(snapshot, data, pfvr::osdDisplayHz(), text);
+    osd_->update(reinterpret_cast<HWND>(ownerHandle), offset, text.lines, true);
+}
+
 void Filter::pace(REFERENCE_TIME media, std::uint64_t gen) {
     if (innerInGraph_ || !clock_ || !pacing_.load() || cancelled(gen))
         return;
@@ -2491,6 +2550,8 @@ HRESULT Filter::Stop() {
         output_->endStream();
 #ifdef PF_RENDERER_MODE
     forwardState(State_Stopped);
+    if (osd_)
+        osd_->setVisible(false);
 #endif
     trace().flush();
     return S_OK;
@@ -2715,4 +2776,3 @@ HRESULT createPage(REFIID iid, void **out) {
     return hr;
 }
 } // namespace pfvr
-

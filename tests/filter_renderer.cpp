@@ -181,6 +181,7 @@ int main() {
     check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "COM initialization");
     _putenv_s("POLARISFLOW_FRC", "1");
     _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    _putenv_s("POLARISFLOW_OSD", "1");
 
     IBaseFilter *filter = nullptr;
     check(pfvr::createFilter(IID_IBaseFilter, reinterpret_cast<void **>(&filter)), "create filter");
@@ -257,9 +258,23 @@ int main() {
                 static_cast<unsigned long long>(data.framesDrawn),
                 static_cast<unsigned long long>(data.lateSamples));
 
+    // OSD-02: the overlay lives on its own thread with the expected styles.
+    Sleep(300);
+    HWND overlayWindow = FindWindowW(L"PolarisFlowOsdOverlay", nullptr);
+    require(overlayWindow != nullptr, "OSD overlay window exists");
+    const LONG_PTR overlayStyle = GetWindowLongPtrW(overlayWindow, GWL_EXSTYLE);
+    require((overlayStyle & WS_EX_LAYERED) != 0, "OSD overlay is layered");
+    require((overlayStyle & WS_EX_TRANSPARENT) != 0, "OSD overlay is click-through");
+    require((overlayStyle & WS_EX_NOACTIVATE) != 0, "OSD overlay does not activate");
+    require(GetForegroundWindow() != overlayWindow, "OSD overlay does not steal focus");
+
     memory->Release();
     first->Release();
+    check(filter->Stop(), "stop the renderer filter");
     filter->Release();
+    Sleep(300);
+    require(FindWindowW(L"PolarisFlowOsdOverlay", nullptr) == nullptr,
+            "OSD overlay window is destroyed with the filter");
     CoUninitialize();
     std::puts("pass");
     return 0;

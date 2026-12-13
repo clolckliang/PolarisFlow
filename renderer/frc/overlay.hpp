@@ -65,11 +65,32 @@ class OsdOverlay {
     void follow(HWND owner, int margin = 12) {
         owner_ = owner;
         margin_ = margin;
+        offset_ = {margin, margin};
+        reposition();
+    }
+
+    // Position at a client offset inside the owner (for example the video
+    // rectangle reported by the renderer).
+    void followClient(HWND owner, POINT offset) {
+        owner_ = owner;
+        offset_ = offset;
+        margin_ = 0;
+        reposition();
+    }
+
+    void showAt(POINT screenOrigin) {
+        if (!hwnd_)
+            return;
+        SetWindowPos(hwnd_, HWND_TOPMOST, screenOrigin.x, screenOrigin.y, width_, height_,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    void reposition() {
         if (!hwnd_ || !owner_)
             return;
-        POINT origin{0, 0};
+        POINT origin{offset_.x, offset_.y};
         ClientToScreen(owner_, &origin);
-        SetWindowPos(hwnd_, HWND_TOPMOST, origin.x + margin_, origin.y + margin_, width_, height_,
+        SetWindowPos(hwnd_, HWND_TOPMOST, origin.x, origin.y, width_, height_,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
@@ -143,7 +164,7 @@ class OsdOverlay {
         width_ = width + 20;
         height_ = 4 * 18 + 8;
         if (owner_)
-            follow(owner_, margin_);
+            reposition();
         else
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, width_, height_, SWP_NOACTIVATE | SWP_NOMOVE);
         InvalidateRect(hwnd_, nullptr, TRUE);
@@ -152,6 +173,7 @@ class OsdOverlay {
     HWND hwnd_ = nullptr;
     HWND owner_ = nullptr;
     int margin_ = 12;
+    POINT offset_{12, 12};
     int width_ = 10;
     int height_ = 10;
     wchar_t lines_[4][176]{};
