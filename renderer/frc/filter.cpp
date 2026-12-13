@@ -548,6 +548,7 @@ class Filter final : public IBaseFilter {
     HRESULT findInnerInput();
     void forwardState(FILTER_STATE state);
     void pace(REFERENCE_TIME media);
+    void ensureDestination();
 #endif
     bool enabled() const { return enabled_; }
     bool innerInGraph() const {
@@ -613,6 +614,8 @@ class Filter final : public IBaseFilter {
     REFERENCE_TIME mediaBase_ = 0;
     bool hasBase_ = false;
     std::atomic<bool> pacing_{false};
+    bool destinationSet_ = false;
+    bool destinationLogged_ = false;
 #endif
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
@@ -1301,7 +1304,7 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         return E_POINTER;
     *out = nullptr;
 #ifdef PF_RENDERER_MODE
-    {
+    if (std::getenv("POLARISFLOW_FRC_TRACE")) {
         wchar_t line[128]{};
         StringCchPrintfW(line, 128, L"qi: iid=%08lX", static_cast<unsigned long>(iid.Data1));
         noteEvent(line);
@@ -1404,6 +1407,8 @@ HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
             StringCchPrintfW(line, 200, L"renderer: inner connect hr=0x%08lX",
                              static_cast<unsigned long>(wired));
             noteEvent(line);
+            if (SUCCEEDED(wired))
+                ensureDestination();
         }
         wiring_ = false;
     }
@@ -1547,6 +1552,44 @@ void Filter::pace(REFERENCE_TIME media) {
             millis = 1;
         Sleep(millis);
     }
+}
+
+// MPC-VR's DX11 path clears the back buffer and skips the picture while the
+// destination rectangle is empty. Players normally set it; when the filter is
+// hosted the player may never do so, so fill it in from the owner window.
+void Filter::ensureDestination() {
+    if (destinationSet_ || !inner_)
+        return;
+    IBasicVideo *basic = nullptr;
+    if (FAILED(inner_->QueryInterface(IID_IBasicVideo, reinterpret_cast<void **>(&basic))) ||
+        !basic)
+        return;
+    long width = 0, height = 0;
+    OAHWND owner = 0;
+    IVideoWindow *window = nullptr;
+    if (SUCCEEDED(inner_->QueryInterface(IID_IVideoWindow, reinterpret_cast<void **>(&window))) &&
+        window) {
+        if (SUCCEEDED(window->get_Owner(&owner)) && owner) {
+            RECT rect{};
+            if (GetClientRect(reinterpret_cast<HWND>(owner), &rect)) {
+                width = rect.right - rect.left;
+                height = rect.bottom - rect.top;
+            }
+        }
+        window->Release();
+    }
+    if (width > 0 && height > 0 &&
+        SUCCEEDED(basic->SetDestinationPosition(0, 0, width, height))) {
+        destinationSet_ = true;
+        noteEvent(L"renderer: destination rectangle set");
+    } else if (!destinationLogged_) {
+        destinationLogged_ = true;
+        wchar_t line[160]{};
+        StringCchPrintfW(line, 160, L"renderer: destination pending owner=0x%lX size=%ldx%ld",
+                         static_cast<unsigned long>(owner), width, height);
+        noteEvent(line);
+    }
+    basic->Release();
 }
 #endif
 
@@ -1699,6 +1742,10 @@ void Filter::logProgress() {
 HRESULT Filter::onSample(IMediaSample *sample) {
     if (flushing_ || !format_.valid)
         return S_FALSE;
+#ifdef PF_RENDERER_MODE
+    if (!destinationSet_)
+        ensureDestination();
+#endif
     ++framesIn_;
     if (!enabled_) {
         // Passthrough keeps the decoder's own sample, timestamps and flags.
@@ -1954,8 +2001,10 @@ HRESULT Filter::JoinFilterGraph(IFilterGraph *graph, LPCWSTR) {
     if (graph_)
         graph_->Release();
     graph_ = graph;
+#ifdef PF_RENDERER_MODE
     if (inner_)
         inner_->JoinFilterGraph(graph, L"PolarisFlow MPCVR");
+#endif
     return S_OK;
 }
 } // namespace

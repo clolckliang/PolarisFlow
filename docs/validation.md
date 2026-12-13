@@ -107,4 +107,36 @@ python tools/compare_mvu.py build-vk/Release/pf-convert.exe --vulkan --samples b
 
 ### 5.2 未采用的实验：4 像素网格金字塔
 
+
 把金字塔搜索的细网格从 8 像素改成 4 像素（名义 `pyramid4`）在四组样片上全部退化：30→60 30.785（对照 30.906）、24→60 31.551（31.661）、Big Buck Bunny 33.652（35.346）、bikes 26.899（27.615）。实验同时暴露并修复了 `merge` 硬编码 8 像素步长的问题；修复后 8 像素路径的输出哈希不变，4 像素路径仍全面落后，因此没有保留该模式。结论：在当前合成核与投影方式下，加密细网格不带来收益，后续画质工作应转向搜索质量与遮挡置信度，而不是采样密度。
+
+## 6. M2 实播记录（PotPlayer + 渲染器包装）
+
+2026-12-13，Windows 11 25H2，AMD Radeon(TM) Graphics（核显），PotPlayer 251230（1.7.22759，Pure Codec 版），LAV Filters 解码，MPC Video Renderer 渲染。
+
+片源：`Shameless.US.S01E01.2011.1080p.Blu-ray.x265.10bit`，HEVC 10-bit，23.976 fps，经 LAV 输出 NV12 1920×1080。
+
+安装与播放：
+
+```powershell
+.\tools\install_renderer.ps1            # 备份原版 MPCVR 并替换为 PolarisFlowRenderer.ax
+.\tools\play_with_frc.ps1 -File "...mkv" # POLARISFLOW_FRC=1
+```
+
+日志（`%TEMP%\PolarisFlowFRC-play.log`）：
+
+```
+start: interpolation=on backend=vulkan rate=24000/1001->60000/1001 size=1920x1080 stride=1920
+renderer: destination rectangle set
+progress: in=337 out=841  dropped=0 interpolation=on
+progress: in=433 out=1081 dropped=0 interpolation=on
+progress: in=625 out=1561 dropped=0 interpolation=on
+```
+
+- 输出/输入 = 2.5，即 23.976 → 59.94；25 秒窗口内输入严格 24.0 帧/秒（实时节拍正确）。
+- 丢帧计数为 0；首帧亮度均值 115（帧内容有效）。
+- 关掉 `POLARISFLOW_FRC` 时 `out=in`，纯透传可用。
+
+实播中确认的关键缺陷：包装器必须替播放器调用 `IBasicVideo::SetDestinationPosition`，否则 MPCVR 的 DX11 路径清空后台缓冲后跳过绘制，表现为纯黑屏。目标尺寸取自内部 MPCVR 的 `IVideoWindow::get_Owner` 窗口客户区。
+
+已知限制：目标矩形只在开播时设置一次，播放中改变窗口大小需要重新开始播放；拖动进度条的起点偏移仍未修；10-bit/P010 依赖 LAV 先转 NV12。
