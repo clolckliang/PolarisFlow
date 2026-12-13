@@ -1121,13 +1121,13 @@ void timingFormula() {
     pfvr::Presentation p{};
     require(!p.valid(), "no timeline before Run");
     p = {10000000, 40000000, 1.0, true};
-    require(p.due(40000000) == 10000000, "segment start maps to tStart");
-    require(p.due(40416667) == 10416667, "first frame maps to tStart + 41.67 ms");
-    require(p.due(40833334) == 10833334, "target is arrival independent");
+    require(p.due(0) == 10000000, "stream time zero maps to tStart");
+    require(p.due(416667) == 10416667, "first frame maps to tStart + 41.67 ms");
+    require(p.due(833334) == 10833334, "target is arrival independent");
     p.rate = 2.0;
-    require(p.due(40833334) == 10416667, "2x rate halves the segment-relative time");
+    require(p.due(833334) == 10416667, "2x rate halves the stream time");
     p.rate = 0.5;
-    require(p.due(40833334) == 11666668, "0.5x rate doubles the segment-relative time");
+    require(p.due(833334) == 11666668, "0.5x rate doubles the stream time");
     p = {0, 0, 1.0, true};
     require(p.due(-1000000) == -1000000, "preroll maps before tStart");
     require(p.lateBy(5000, 0) == 5000, "lateness is measured in the same clock domain");

@@ -13,10 +13,13 @@ struct Presentation {
 
     bool valid() const { return known && rate > 0.0; }
 
+    // Sample times are stream time: zero corresponds to the segment start, so
+    // the segment offset must NOT be subtracted here. NewSegment.start only
+    // tells us which media position that zero refers to.
     REFERENCE_TIME due(REFERENCE_TIME media) const {
         if (!valid())
             return 0;
-        return start + REFERENCE_TIME(double(media - segment) / rate);
+        return start + REFERENCE_TIME(double(media) / rate);
     }
 
     // Positive = submitted after its due time; only meaningful in one clock domain.
