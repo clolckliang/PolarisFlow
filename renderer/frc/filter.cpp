@@ -748,6 +748,7 @@ class Filter final : public IBaseFilter,
     HRESULT STDMETHODCALLTYPE Apply(std::uint32_t previewId,
                                     pfvr::FrcApplyV1 *result) override;
     HRESULT STDMETHODCALLTYPE Cancel(std::uint32_t previewId) override;
+    HRESULT STDMETHODCALLTYPE GetHealth(pfvr::FrcHealthV1 *out) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -917,7 +918,7 @@ class Filter final : public IBaseFilter,
     std::atomic<std::uint64_t> rejected_{0}, failedFrames_{0}, cancelled_{0};
     std::atomic<std::int64_t> lateLastUs_{0}, lateMaxUs_{0};
     std::atomic<std::uint64_t> lateSamples_{0};
-    bool enabled_ = false;
+    std::atomic<bool> enabled_{false};
     std::atomic<std::uint64_t> framesIn_{0}, framesOut_{0}, dropped_{0};
     unsigned traceId_ = 0;
     long long sampleIndex_ = 0;
@@ -964,6 +965,13 @@ class Filter final : public IBaseFilter,
     void validateConfigLocked(const pfvr::FrcConfigV1 &config,
                               pfvr::FrcValidationV1 &result);
     bool rebuildPipelineLocked(const pfvr::FrcConfigV1 &config);
+    void noteSynthesisFailure(const wchar_t *reason);
+    std::mutex healthLock_;
+    std::wstring failureReason_;
+    std::atomic<std::uint32_t> synthesisFailures_{0};
+    std::atomic<std::uint64_t> lastFailureQpcMs_{0};
+    std::atomic<bool> deviceFallback_{false};
+    bool injectSynthesisFailure_ = false;
     std::uint64_t milestone_ = 120;
 };
 
@@ -1492,6 +1500,7 @@ Filter::Filter() {
     controlSource_ = (std::getenv("POLARISFLOW_FRC") || std::getenv("POLARISFLOW_FRC_GPU"))
                          ? pfvr::frcSourceEnvironment
                          : pfvr::frcSourceDefault;
+    injectSynthesisFailure_ = std::getenv("POLARISFLOW_FRC_TEST_SYNTH_FAIL") != nullptr;
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
     if (!input_ || !output_)
@@ -2058,6 +2067,7 @@ bool Filter::rebuildPipelineLocked(const pfvr::FrcConfigV1 &config) {
             enabled_ = true;
             radius_ = static_cast<int>(config.radius);
             passthroughSegment_ = false;
+            deviceFallback_ = false;
         } else {
             enabled_ = false;
             pipeline_.reset();
@@ -2151,7 +2161,7 @@ HRESULT Filter::Apply(std::uint32_t previewId, pfvr::FrcApplyV1 *result) {
         wcsncpy_s(result->reason, check.reason, _TRUNCATE);
         return S_OK;
     }
-    const bool same = found->second.enabled == controlActive_.enabled &&
+    const bool same = (found->second.enabled != 0) == enabled_.load() &&
                       found->second.radius == controlActive_.radius &&
                       found->second.mode == controlActive_.mode &&
                       found->second.gpu == controlActive_.gpu;
@@ -2177,6 +2187,43 @@ HRESULT Filter::Apply(std::uint32_t previewId, pfvr::FrcApplyV1 *result) {
 HRESULT Filter::Cancel(std::uint32_t previewId) {
     std::lock_guard<std::mutex> lock(controlLock_);
     previews_.erase(previewId);
+    return S_OK;
+}
+
+void Filter::noteSynthesisFailure(const wchar_t *reason) {
+    deviceFallback_ = true;
+    ++synthesisFailures_;
+    lastFailureQpcMs_ = diagNowMs();
+    {
+        std::lock_guard<std::mutex> lock(healthLock_);
+        failureReason_ = reason ? reason : L"synthesis failure";
+    }
+    // Degrade to passthrough for the rest of this segment and keep it disabled
+    // until an explicit Apply rebuilds the pipeline.
+    enabled_ = false;
+    passthroughSegment_ = true;
+    noteEvent(reason ? reason : L"synthesis failure");
+}
+
+HRESULT Filter::GetHealth(pfvr::FrcHealthV1 *out) {
+    if (!out)
+        return E_POINTER;
+    if (out->size != 0 && out->size < sizeof(pfvr::FrcHealthV1))
+        return E_INVALIDARG;
+    pfvr::FrcHealthV1 health{};
+    health.size = sizeof(health);
+    health.version = 1;
+    health.fallbackActive = deviceFallback_.load() ? 1 : 0;
+    health.synthesisFailures = synthesisFailures_.load();
+    health.lastFailureQpcMs = lastFailureQpcMs_.load();
+    {
+        std::lock_guard<std::mutex> lock(healthLock_);
+        wcsncpy_s(health.reason, failureReason_.c_str(), _TRUNCATE);
+    }
+    const std::size_t bytes = out->size ? out->size : sizeof(health);
+    const std::size_t copy = std::min(bytes, sizeof(health));
+    std::memcpy(out, &health, copy);
+    out->size = static_cast<std::uint32_t>(copy);
     return S_OK;
 }
 
@@ -3295,11 +3342,25 @@ HRESULT Filter::onSample(IMediaSample *sample) {
         };
         if (!forwardSelf) {
             const std::int64_t generateStart = perfNowUs();
-            pipeline_->push(View(source, std::size_t(format_.packed())), emit);
-            perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
-            algoStats_ = pipeline_->lastStats();
-            algoValid_ = true;
-            ++segmentIndex_;
+            try {
+                if (injectSynthesisFailure_) {
+                    injectSynthesisFailure_ = false;
+                    throw std::runtime_error("injected synthesis failure");
+                }
+                pipeline_->push(View(source, std::size_t(format_.packed())), emit);
+                perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
+                algoStats_ = pipeline_->lastStats();
+                algoValid_ = true;
+                ++segmentIndex_;
+            } catch (const std::exception &error) {
+                outputs.clear();
+                noteSynthesisFailure(widen(error.what()).c_str());
+                forwardSelf = true;
+            } catch (...) {
+                outputs.clear();
+                noteSynthesisFailure(L"synthesis failure");
+                forwardSelf = true;
+            }
         }
     }
     if (forwardSelf) {
@@ -3341,12 +3402,21 @@ HRESULT Filter::onEndOfStream() {
                 pending_.clear();
             }
             const std::int64_t generateStart = perfNowUs();
-            pipeline_->end([&](const frc::Slot &slot, View frame) {
-                outputs.emplace_back(baseTime_ + slot.stamp, Frame(frame.begin(), frame.end()));
-            });
-            perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
-            algoStats_ = pipeline_->lastStats();
-            algoValid_ = true;
+            try {
+                pipeline_->end([&](const frc::Slot &slot, View frame) {
+                    outputs.emplace_back(baseTime_ + slot.stamp,
+                                         Frame(frame.begin(), frame.end()));
+                });
+                perfAdd(pfvr::frcPerfGenerate, perfNowUs() - generateStart);
+                algoStats_ = pipeline_->lastStats();
+                algoValid_ = true;
+            } catch (const std::exception &error) {
+                outputs.clear();
+                noteSynthesisFailure(widen(error.what()).c_str());
+            } catch (...) {
+                outputs.clear();
+                noteSynthesisFailure(L"end-of-stream synthesis failure");
+            }
         }
         deliverBatch(outputs, gen, span);
     }

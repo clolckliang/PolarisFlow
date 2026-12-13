@@ -24,6 +24,14 @@
 
 环境变量（`POLARISFLOW_FRC`、`POLARISFLOW_FRC_GPU`）作为显式覆盖，`GetActive.source` 标为 `environment`。
 
+### 设备丢失回退
+
+- `IFrcControl::GetHealth(FrcHealthV1*)`：`fallbackActive`、`synthesisFailures`、`lastFailureQpcMs`、定宽 `reason[96]`；
+- 合成 `push/end` 抛异常时：清空本批输出、`enabled_` 置 false、`passthroughSegment_` 置 true，当前帧立即走原样本透传；后续帧继续透传，不中断解码；
+- 回退状态保留到显式 `Apply` 成功重建 pipeline 为止；`Apply` 用**实际生效的** `enabled_` 判断是否需要重建，因此设备恢复后重新应用同一请求配置即可恢复插帧；
+- 后端不会自动重连；UI 需通过 `GetHealth` 展示回退原因；
+- 测试注入：`POLARISFLOW_FRC_TEST_SYNTH_FAIL=1` 让下一次合成抛 `injected synthesis failure`（仅测试用）。
+
 ## 测试
 
 `controlApi`（`tests/filter_graph_io.cpp`）：
@@ -37,6 +45,7 @@
 - GPU 变更仍返回 `requiresReconnect`、Apply 失败且 A 的 revision/gpu 不变；
 - 打开慢预览 → 另一个预览先应用 → 慢预览 Apply 报 stale 并保留 A；
 - 环境来源标记。
+- `controlHealth`：注入一次合成异常 → 当前帧透传、`GetHealth.fallbackActive=1`、原因含 `injected`、后续帧继续交付；重新 `Apply` 同一请求配置成功，`fallbackActive` 清零，后续帧恢复插帧。
 
 全套 9/9。
 

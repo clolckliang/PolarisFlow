@@ -256,6 +256,15 @@ struct FrcApplyV1 {
 };
 inline constexpr GUID frcControlId = {
     0x6d4a1f73, 0x2b95, 0x4c08, {0xa7, 0x3e, 0x51, 0xd8, 0x9b, 0x62, 0x0f, 0x47}};
+struct FrcHealthV1 {
+    std::uint32_t size = sizeof(FrcHealthV1);
+    std::uint32_t version = 1;
+    std::uint32_t fallbackActive = 0;
+    std::uint32_t synthesisFailures = 0;
+    std::uint64_t lastFailureQpcMs = 0;
+    wchar_t reason[96] = L"";
+    std::uint32_t reserved[4] = {};
+};
 struct IFrcControl : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetCapabilities(FrcStageDescriptorV1 *stages,
                                                       std::uint32_t capacity,
@@ -270,6 +279,7 @@ struct IFrcControl : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Apply(std::uint32_t previewId,
                                             FrcApplyV1 *result) = 0;
     virtual HRESULT STDMETHODCALLTYPE Cancel(std::uint32_t previewId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetHealth(FrcHealthV1 *out) = 0;
 };
 
 // Creates the frame interpolation filter. The caller owns the returned reference.

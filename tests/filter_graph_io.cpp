@@ -1673,6 +1673,49 @@ void controlApi() {
     check(first.filter->Stop(), "stop first control filter");
     check(second.filter->Stop(), "stop second control filter");
 }
+
+// CP-01: a synthesis exception degrades to passthrough and can be recovered by
+// re-applying the same requested config.
+void controlHealth() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    _putenv_s("POLARISFLOW_FRC_TEST_SYNTH_FAIL", "1");
+    Harness h;
+    check(h.push(64, 0), "failure frame forwarded");
+    pfvr::IFrcControl *control = nullptr;
+    check(h.filter->QueryInterface(pfvr::frcControlId, reinterpret_cast<void **>(&control)),
+          "health control interface");
+    pfvr::FrcHealthV1 health{};
+    health.size = 0;
+    check(control->GetHealth(&health), "read health");
+    require(health.fallbackActive == 1 && health.synthesisFailures >= 1,
+            "failure activates fallback");
+    require(std::wcsstr(health.reason, L"injected") != nullptr, "failure reason is reported");
+    check(h.push(64, 416667), "degraded frame forwarded");
+    require(h.counters().framesOut >= 2, "passthrough keeps delivering");
+
+    pfvr::FrcActiveV1 active{};
+    active.size = 0;
+    check(control->GetActive(&active), "active before recovery");
+    pfvr::FrcConfigV1 config = active.config;
+    config.size = sizeof(config);
+    config.expectedRevision = active.revision;
+    pfvr::FrcValidationV1 validation{};
+    std::uint32_t preview = 0;
+    check(control->BeginPreview(&config, &validation, &preview), "recovery preview");
+    require(validation.ok == 1 && validation.requiresReconnect == 0, "recovery is hot");
+    pfvr::FrcApplyV1 applied{};
+    check(control->Apply(preview, &applied), "recovery apply");
+    require(applied.ok == 1, "recovery rebuild succeeds");
+    health.size = 0;
+    check(control->GetHealth(&health), "health after recovery");
+    require(health.fallbackActive == 0, "fallback clears after rebuild");
+    check(h.push(64, 833333), "recovery seed frame");
+    check(h.push(64, 1250000), "recovery pair frame");
+    control->Release();
+    _putenv_s("POLARISFLOW_FRC_TEST_SYNTH_FAIL", "");
+    check(h.filter->Stop(), "stop health filter");
+}
 } // namespace
 
 int main() {
@@ -1699,6 +1742,7 @@ int main() {
     pairStatistics();
     algoApi();
     controlApi();
+    controlHealth();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");
