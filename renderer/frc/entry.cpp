@@ -2,6 +2,8 @@
 #include "frc/filter.hpp"
 #include "ids.hpp"
 #include <atomic>
+#include <cstdio>
+#include <cwchar>
 #include <dshow.h>
 #include <new>
 #include <strsafe.h>
@@ -109,6 +111,23 @@ HRESULT registerFilter(bool install) {
     mapper->Release();
     return hr;
 }
+
+// regsvr32 hides the returned HRESULT; leave a short trail in %TEMP% instead.
+void note(const wchar_t *step, HRESULT hr) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    StringCchCatW(path, MAX_PATH, L"PolarisFlowFRC-install.log");
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path, L"a, ccs=UTF-8") != 0 || !file)
+        return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::fwprintf(file, L"%04u-%02u-%02u %02u:%02u:%02u %ls hr=0x%08lX\n", now.wYear, now.wMonth,
+                  now.wDay, now.wHour, now.wMinute, now.wSecond, step,
+                  static_cast<unsigned long>(hr));
+    std::fclose(file);
+}
 } // namespace
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
@@ -140,10 +159,12 @@ STDAPI DllRegisterServer() {
     HRESULT hr = registerClass(pfvr::frcPageId, true);
     if (SUCCEEDED(hr))
         hr = registerClass(pfvr::frcId, true);
-    if (SUCCEEDED(hr))
-        hr = registerFilter(true);
-    if (FAILED(hr))
-        registerClass(pfvr::frcId, false);
+    note(L"register class", hr);
+    if (SUCCEEDED(hr)) {
+        // Filter-list registration is optional: a player can add the filter by CLSID.
+        const HRESULT mapped = registerFilter(true);
+        note(L"register filter", mapped);
+    }
     if (SUCCEEDED(init))
         CoUninitialize();
     return hr;
@@ -151,11 +172,11 @@ STDAPI DllRegisterServer() {
 
 STDAPI DllUnregisterServer() {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    HRESULT hr = registerFilter(false);
-    if (SUCCEEDED(hr))
-        hr = registerClass(pfvr::frcId, false);
+    note(L"unregister filter", registerFilter(false));
+    HRESULT hr = registerClass(pfvr::frcId, false);
     if (SUCCEEDED(hr))
         hr = registerClass(pfvr::frcPageId, false);
+    note(L"unregister class", hr);
     if (SUCCEEDED(init))
         CoUninitialize();
     return hr;

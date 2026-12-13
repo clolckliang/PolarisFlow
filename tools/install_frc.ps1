@@ -18,6 +18,22 @@ $pageId = '{6C2A8F35-41D0-4B7E-8352-7A19C62D04BF}'
 $stockMpc = '{71F080AA-8661-4093-B15E-4F6903E77D0A}'
 $exports = 'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer'
 
+if (-not ('PolarisNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PolarisNative {
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr LoadLibraryW(string path);
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Ansi)]
+    public static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("kernel32")]
+    public static extern bool FreeLibrary(IntPtr module);
+}
+public delegate int HResultCall();
+'@
+}
+
 function Test-Elevated {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -45,26 +61,37 @@ function Get-InprocServer([string]$clsid) {
 }
 
 function Test-Exports([string]$file) {
-    if (-not ('Native.Kernel' -as [type])) {
-        Add-Type -Namespace Native -Name Kernel -MemberDefinition @'
-[DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
-public static extern IntPtr LoadLibraryW(string path);
-[DllImport("kernel32", SetLastError = true, CharSet = CharSet.Ansi)]
-public static extern IntPtr GetProcAddress(IntPtr module, string name);
-[DllImport("kernel32")]
-public static extern bool FreeLibrary(IntPtr module);
-'@
-    }
-    $module = [Native.Kernel]::LoadLibraryW($file)
+    $module = [PolarisNative]::LoadLibraryW($file)
     if ($module -eq [IntPtr]::Zero) {
         return @{ ok = $false; missing = @($exports); error = "LoadLibrary 失败，Win32 错误 $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
     }
     $missing = @()
     foreach ($name in $exports) {
-        if ([Native.Kernel]::GetProcAddress($module, $name) -eq [IntPtr]::Zero) { $missing += $name }
+        if ([PolarisNative]::GetProcAddress($module, $name) -eq [IntPtr]::Zero) { $missing += $name }
     }
-    [Native.Kernel]::FreeLibrary($module) | Out-Null
+    [PolarisNative]::FreeLibrary($module) | Out-Null
     return @{ ok = $missing.Count -eq 0; missing = $missing; error = '' }
+}
+
+function Invoke-ComEntry([string]$file, [string]$name) {
+    $module = [PolarisNative]::LoadLibraryW($file)
+    if ($module -eq [IntPtr]::Zero) {
+        throw "无法加载 $file，Win32 错误 $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    try {
+        $proc = [PolarisNative]::GetProcAddress($module, $name)
+        if ($proc -eq [IntPtr]::Zero) { throw "缺少导出 $name" }
+        $fn = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer($proc, [HResultCall])
+        return [int]$fn.Invoke()
+    } finally {
+        [PolarisNative]::FreeLibrary($module) | Out-Null
+    }
+}
+
+function Get-InstallLog {
+    $path = Join-Path ([IO.Path]::GetTempPath()) 'PolarisFlowFRC-install.log'
+    if (Test-Path -LiteralPath $path) { return @{ path = $path; tail = (Get-Content -LiteralPath $path -Tail 4) } }
+    return $null
 }
 
 function Show-Status([string]$file) {
@@ -126,12 +153,20 @@ function Install-Filter([string]$file) {
     if ($existing -and $existing -ne $file) {
         throw "该 CLSID 已指向 $existing。先卸载旧副本（-Unregister），避免覆盖别的目录。"
     }
-    $regsvr = Join-Path $env:WINDIR 'System32\regsvr32.exe'
-    & $regsvr /s $file
-    if ($LASTEXITCODE -ne 0) { throw "regsvr32 返回 $LASTEXITCODE" }
+    $hr = Invoke-ComEntry $file 'DllRegisterServer'
+    if ($hr -ne 0) {
+        $log = Get-InstallLog
+        $detail = if ($log) { "`n$($log.tail -join "`n")" } else { '' }
+        throw ("DllRegisterServer 返回 0x{0:X8}{1}" -f ($hr -band 0xffffffff), $detail)
+    }
     $now = Get-InprocServer $frcId
     if (-not $now) { throw '注册后仍找不到 CLSID，检查是否用管理员 PowerShell 运行、以及文件是否完整。' }
     Write-Host ("已注册: {0}" -f $now) -ForegroundColor Green
+    $log = Get-InstallLog
+    if ($log) {
+        Write-Host '安装日志（%TEMP%\PolarisFlowFRC-install.log）:'
+        $log.tail | ForEach-Object { Write-Host "  $_" }
+    }
     Write-Host '下一步：播放器添加外部滤镜，并把硬件加速改为「无」。'
 }
 
@@ -144,8 +179,12 @@ function Remove-Filter([string]$file) {
     if ($existing -ne $file) {
         throw "注册的是 $existing，不是当前文件。请对该副本执行 -Unregister -Path。"
     }
-    $regsvr = Join-Path $env:WINDIR 'System32\regsvr32.exe'
-    & $regsvr /s /u $file
+    $hr = Invoke-ComEntry $file 'DllUnregisterServer'
+    if ($hr -ne 0) {
+        $log = Get-InstallLog
+        $detail = if ($log) { "`n$($log.tail -join "`n")" } else { '' }
+        throw ("DllUnregisterServer 返回 0x{0:X8}{1}" -f ($hr -band 0xffffffff), $detail)
+    }
     if (Get-InprocServer $frcId) { throw '卸载后 CLSID 仍存在，请检查权限。' }
     Write-Host '已卸载。' -ForegroundColor Green
 }

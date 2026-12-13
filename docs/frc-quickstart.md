@@ -69,6 +69,8 @@ $env:POLARISFLOW_FRC = '1'
 | 卡顿、dropped 增长 | CPU 后端在 1080p 跑不动 | 用 GPU 构建；先用 720p 验证链路 |
 | 属性页显示 no status | 打开的是别的滤镜属性页 | 确认选中的是 PolarisFlow FRC |
 
+安装失败时脚本会打印 `DllRegisterServer` 的 HRESULT 和 `%TEMP%\PolarisFlowFRC-install.log` 的最后几行。`0x80070005` 表示没有管理员权限；其它错误码按日志里的步骤定位（`register class` 或 `register filter`）。滤镜列表登记失败不影响按 CLSID 添加外部滤镜，脚本会把它作为警告显示。
+
 ## 8. 已知限制
 
 - 只接受逐行 8-bit NV12 系统内存帧；P010、10-bit、HDR 会透传。
