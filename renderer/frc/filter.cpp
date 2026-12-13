@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <amvideo.h>
 #include <dvdmedia.h>
 #include <memory>
@@ -678,7 +679,8 @@ class Filter final : public IBaseFilter,
                      public pfvr::IFrcSnapshot,
                      public pfvr::IFrcDiag,
                      public pfvr::IFrcPerf,
-                     public pfvr::IFrcAlgo {
+                     public pfvr::IFrcAlgo,
+                     public pfvr::IFrcControl {
   public:
     Filter();
     ~Filter();
@@ -734,6 +736,18 @@ class Filter final : public IBaseFilter,
     HRESULT STDMETHODCALLTYPE MarkNow() override;
     HRESULT STDMETHODCALLTYPE Read(pfvr::FrcPerfSnapshotV1 *out) override;
     HRESULT STDMETHODCALLTYPE Read(pfvr::FrcAlgoSnapshotV1 *out) override;
+    HRESULT STDMETHODCALLTYPE GetCapabilities(pfvr::FrcStageDescriptorV1 *stages,
+                                              std::uint32_t capacity, std::uint32_t *count,
+                                              std::uint32_t *total) override;
+    HRESULT STDMETHODCALLTYPE GetActive(pfvr::FrcActiveV1 *out) override;
+    HRESULT STDMETHODCALLTYPE Validate(const pfvr::FrcConfigV1 *config,
+                                       pfvr::FrcValidationV1 *result) override;
+    HRESULT STDMETHODCALLTYPE BeginPreview(const pfvr::FrcConfigV1 *config,
+                                           pfvr::FrcValidationV1 *result,
+                                           std::uint32_t *previewId) override;
+    HRESULT STDMETHODCALLTYPE Apply(std::uint32_t previewId,
+                                    pfvr::FrcApplyV1 *result) override;
+    HRESULT STDMETHODCALLTYPE Cancel(std::uint32_t previewId) override;
 
     HRESULT onSample(IMediaSample *sample);
     HRESULT onEndOfStream();
@@ -939,6 +953,16 @@ class Filter final : public IBaseFilter,
     void perfAdd(std::uint32_t stage, std::int64_t us);
     polaris::PairStats algoStats_{};
     bool algoValid_ = false;
+    std::mutex controlLock_;
+    pfvr::FrcConfigV1 controlActive_{};
+    std::uint32_t controlRevision_ = 1;
+    std::uint32_t controlSource_ = pfvr::frcSourceDefault;
+    std::map<std::uint32_t, pfvr::FrcConfigV1> previews_;
+    std::uint32_t nextPreviewId_ = 1;
+    std::uint64_t instanceId_ = 0;
+    static inline std::atomic<std::uint64_t> instanceCounter_{1};
+    void validateConfigLocked(const pfvr::FrcConfigV1 &config,
+                              pfvr::FrcValidationV1 &result);
     std::uint64_t milestone_ = 120;
 };
 
@@ -1457,6 +1481,16 @@ Filter::Filter() {
     if (wantGpu)
         backend_ = L"cpu (no PF_VULKAN)";
 #endif
+    instanceId_ = instanceCounter_++;
+    controlActive_ = {};
+    controlActive_.instanceId = instanceId_;
+    controlActive_.enabled = enabled_ ? 1 : 0;
+    controlActive_.radius = static_cast<std::uint32_t>(radius_);
+    controlActive_.mode = 0;
+    controlActive_.gpu = wantGpu ? 1 : 0;
+    controlSource_ = (std::getenv("POLARISFLOW_FRC") || std::getenv("POLARISFLOW_FRC_GPU"))
+                         ? pfvr::frcSourceEnvironment
+                         : pfvr::frcSourceDefault;
     input_ = new (std::nothrow) InputPin(this);
     output_ = new (std::nothrow) OutputPin(this);
     if (!input_ || !output_)
@@ -1769,6 +1803,11 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
         AddRef();
         return S_OK;
     }
+    if (iid == pfvr::frcControlId) {
+        *out = static_cast<pfvr::IFrcControl *>(this);
+        AddRef();
+        return S_OK;
+    }
     if (iid != IID_IUnknown && iid != IID_IBaseFilter && iid != IID_IMediaFilter &&
         iid != IID_IPersist)
 #ifdef PF_RENDERER_MODE
@@ -1900,6 +1939,203 @@ HRESULT Filter::Read(pfvr::FrcAlgoSnapshotV1 *out) {
     const std::size_t copy = std::min(bytes, sizeof(snapshot));
     std::memcpy(out, &snapshot, copy);
     out->size = static_cast<std::uint32_t>(copy);
+    return S_OK;
+}
+
+void Filter::validateConfigLocked(const pfvr::FrcConfigV1 &config,
+                                  pfvr::FrcValidationV1 &result) {
+    result = {};
+    result.size = sizeof(result);
+    result.version = 1;
+    result.revision = controlRevision_;
+    if (config.enabled > 1) {
+        wcscpy_s(result.reason, L"enabled must be 0 or 1");
+        return;
+    }
+    if (config.gpu > 1) {
+        wcscpy_s(result.reason, L"gpu must be 0 or 1");
+        return;
+    }
+    if (config.mode > 1) {
+        wcscpy_s(result.reason, L"mode must be 0 or 1");
+        return;
+    }
+    if (config.radius < 1 || config.radius > 8) {
+        wcscpy_s(result.reason, L"radius must be 1..8");
+        return;
+    }
+    if (config.instanceId != 0 && config.instanceId != instanceId_) {
+        wcscpy_s(result.reason, L"instance mismatch");
+        return;
+    }
+    if (config.expectedRevision != 0 && config.expectedRevision != controlRevision_) {
+        wcscpy_s(result.reason, L"stale revision");
+        return;
+    }
+    result.ok = 1;
+    const bool same = config.enabled == controlActive_.enabled &&
+                      config.radius == controlActive_.radius &&
+                      config.mode == controlActive_.mode && config.gpu == controlActive_.gpu;
+    if (!same) {
+        result.requiresReconnect = 1;
+        wcscpy_s(result.reason, L"hot apply requires frame-boundary rebuild");
+    }
+}
+
+HRESULT Filter::GetCapabilities(pfvr::FrcStageDescriptorV1 *stages, std::uint32_t capacity,
+                                std::uint32_t *count, std::uint32_t *total) {
+    pfvr::FrcStageDescriptorV1 descriptor{};
+    descriptor.size = sizeof(descriptor);
+    descriptor.version = 1;
+    wcscpy_s(descriptor.stageId, L"frc");
+    descriptor.algorithmVersion = 1;
+    std::uint32_t bits = 8;
+    {
+        std::lock_guard<std::mutex> lock(pipelineLock_);
+        if (format_.valid)
+            bits = static_cast<std::uint32_t>(format_.bits);
+    }
+    {
+        std::lock_guard<std::mutex> lock(controlLock_);
+        wcsncpy_s(descriptor.backend, backend_.c_str(), _TRUNCATE);
+        descriptor.inputFormat = bits == 10 ? 1 : 0;
+        descriptor.outputFormat = 0;
+        descriptor.bitDepth = 8;
+        descriptor.multiplierNum = static_cast<std::uint32_t>(target_.num);
+        descriptor.multiplierDen = static_cast<std::uint32_t>(target_.den);
+        descriptor.historyFrames = 1;
+        descriptor.memoryLimitBytes = 512ull * 1024 * 1024;
+        descriptor.paramCount = 4;
+        wcscpy_s(descriptor.params[0].id, L"enabled");
+        descriptor.params[0].type = 0;
+        descriptor.params[0].minimum = 0;
+        descriptor.params[0].maximum = 1;
+        descriptor.params[0].step = 1;
+        descriptor.params[0].defaultValue = static_cast<std::int32_t>(controlActive_.enabled);
+        wcscpy_s(descriptor.params[1].id, L"mode");
+        descriptor.params[1].type = 1;
+        descriptor.params[1].minimum = 0;
+        descriptor.params[1].maximum = 1;
+        descriptor.params[1].step = 1;
+        wcscpy_s(descriptor.params[2].id, L"radius");
+        descriptor.params[2].type = 1;
+        descriptor.params[2].minimum = 1;
+        descriptor.params[2].maximum = 8;
+        descriptor.params[2].step = 1;
+        descriptor.params[2].defaultValue = 4;
+        wcscpy_s(descriptor.params[3].id, L"gpu");
+        descriptor.params[3].type = 0;
+        descriptor.params[3].minimum = 0;
+        descriptor.params[3].maximum = 1;
+        descriptor.params[3].step = 1;
+        descriptor.params[3].defaultValue = static_cast<std::int32_t>(controlActive_.gpu);
+    }
+    const std::uint32_t copied = stages ? std::min(capacity, 1u) : 0u;
+    if (stages && copied)
+        stages[0] = descriptor;
+    if (count)
+        *count = copied;
+    if (total)
+        *total = 1;
+    return S_OK;
+}
+
+HRESULT Filter::GetActive(pfvr::FrcActiveV1 *out) {
+    if (!out)
+        return E_POINTER;
+    if (out->size != 0 && out->size < sizeof(pfvr::FrcActiveV1))
+        return E_INVALIDARG;
+    pfvr::FrcActiveV1 active{};
+    active.size = sizeof(active);
+    active.version = 1;
+    {
+        std::lock_guard<std::mutex> lock(controlLock_);
+        active.revision = controlRevision_;
+        active.source = controlSource_;
+        active.config = controlActive_;
+        active.config.instanceId = instanceId_;
+        active.config.expectedRevision = controlRevision_;
+    }
+    const std::size_t bytes = out->size ? out->size : sizeof(active);
+    const std::size_t copy = std::min(bytes, sizeof(active));
+    std::memcpy(out, &active, copy);
+    out->size = static_cast<std::uint32_t>(copy);
+    return S_OK;
+}
+
+HRESULT Filter::Validate(const pfvr::FrcConfigV1 *config, pfvr::FrcValidationV1 *result) {
+    if (!config || !result)
+        return E_POINTER;
+    if ((config->size != 0 && config->size < sizeof(pfvr::FrcConfigV1)) ||
+        (result->size != 0 && result->size < sizeof(pfvr::FrcValidationV1)))
+        return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(controlLock_);
+    validateConfigLocked(*config, *result);
+    return S_OK;
+}
+
+HRESULT Filter::BeginPreview(const pfvr::FrcConfigV1 *config, pfvr::FrcValidationV1 *result,
+                             std::uint32_t *previewId) {
+    if (!config || !result || !previewId)
+        return E_POINTER;
+    if (config->size != 0 && config->size < sizeof(pfvr::FrcConfigV1))
+        return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(controlLock_);
+    validateConfigLocked(*config, *result);
+    if (!result->ok) {
+        *previewId = 0;
+        return S_OK;
+    }
+    pfvr::FrcConfigV1 copy = *config;
+    copy.instanceId = instanceId_;
+    copy.expectedRevision = controlRevision_;
+    const std::uint32_t id = nextPreviewId_++;
+    previews_[id] = copy;
+    *previewId = id;
+    return S_OK;
+}
+
+HRESULT Filter::Apply(std::uint32_t previewId, pfvr::FrcApplyV1 *result) {
+    if (!result)
+        return E_POINTER;
+    result->ok = 0;
+    result->requiresReconnect = 0;
+    result->revision = 0;
+    result->reason[0] = 0;
+    std::lock_guard<std::mutex> lock(controlLock_);
+    const auto found = previews_.find(previewId);
+    if (found == previews_.end()) {
+        wcscpy_s(result->reason, L"preview not found");
+        result->revision = controlRevision_;
+        return S_OK;
+    }
+    pfvr::FrcValidationV1 check{};
+    check.size = sizeof(check);
+    validateConfigLocked(found->second, check);
+    result->revision = controlRevision_;
+    if (!check.ok) {
+        wcsncpy_s(result->reason, check.reason, _TRUNCATE);
+        return S_OK;
+    }
+    if (check.requiresReconnect) {
+        result->requiresReconnect = 1;
+        wcsncpy_s(result->reason, check.reason, _TRUNCATE);
+        return S_OK;
+    }
+    controlActive_ = found->second;
+    controlActive_.expectedRevision = controlRevision_ + 1;
+    ++controlRevision_;
+    controlSource_ = pfvr::frcSourceControl;
+    previews_.erase(found);
+    result->ok = 1;
+    result->revision = controlRevision_;
+    wcscpy_s(result->reason, L"applied");
+    return S_OK;
+}
+
+HRESULT Filter::Cancel(std::uint32_t previewId) {
+    std::lock_guard<std::mutex> lock(controlLock_);
+    previews_.erase(previewId);
     return S_OK;
 }
 

@@ -188,6 +188,90 @@ struct IFrcAlgo : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Read(FrcAlgoSnapshotV1 *out) = 0;
 };
 
+// CP-01 control plane. Values are deliberately small and versioned; the
+// environment remains an explicit override and the active source is reported.
+enum FrcControlSource : std::uint32_t {
+    frcSourceDefault = 0,
+    frcSourceSaved = 1,
+    frcSourceEnvironment = 2,
+    frcSourceControl = 3,
+};
+struct FrcConfigV1 {
+    std::uint32_t size = sizeof(FrcConfigV1);
+    std::uint32_t version = 1;
+    std::uint64_t instanceId = 0;
+    std::uint32_t expectedRevision = 0;
+    std::uint32_t enabled = 0;
+    std::uint32_t mode = 0; // 0 balanced, 1 pyramid
+    std::uint32_t radius = 4;
+    std::uint32_t gpu = 0;
+    std::uint32_t reserved[4] = {};
+};
+struct FrcValidationV1 {
+    std::uint32_t size = sizeof(FrcValidationV1);
+    std::uint32_t version = 1;
+    std::uint32_t ok = 0;
+    std::uint32_t requiresReconnect = 0;
+    std::uint32_t revision = 0;
+    std::uint32_t reserved = 0;
+    wchar_t reason[96] = L"";
+};
+struct FrcActiveV1 {
+    std::uint32_t size = sizeof(FrcActiveV1);
+    std::uint32_t version = 1;
+    std::uint32_t revision = 0;
+    std::uint32_t source = 0;
+    FrcConfigV1 config{};
+};
+struct FrcParamRangeV1 {
+    wchar_t id[32] = L"";
+    std::uint32_t type = 0; // 0 bool, 1 int
+    std::int32_t minimum = 0, maximum = 0, step = 0, defaultValue = 0;
+    wchar_t unit[16] = L"";
+};
+struct FrcStageDescriptorV1 {
+    std::uint32_t size = sizeof(FrcStageDescriptorV1);
+    std::uint32_t version = 1;
+    wchar_t stageId[32] = L"";
+    std::uint32_t algorithmVersion = 1;
+    wchar_t backend[32] = L"";
+    std::uint32_t inputFormat = 0; // 0 NV12, 1 P010
+    std::uint32_t outputFormat = 0;
+    std::uint32_t bitDepth = 8;
+    std::uint32_t multiplierNum = 0, multiplierDen = 1;
+    std::uint32_t historyFrames = 1;
+    std::uint64_t memoryLimitBytes = 0;
+    std::uint32_t paramCount = 0;
+    FrcParamRangeV1 params[4]{};
+    wchar_t fallbackId[32] = L"passthrough";
+};
+struct FrcApplyV1 {
+    std::uint32_t size = sizeof(FrcApplyV1);
+    std::uint32_t version = 1;
+    std::uint32_t ok = 0;
+    std::uint32_t requiresReconnect = 0;
+    std::uint32_t revision = 0;
+    std::uint32_t reserved = 0;
+    wchar_t reason[96] = L"";
+};
+inline constexpr GUID frcControlId = {
+    0x6d4a1f73, 0x2b95, 0x4c08, {0xa7, 0x3e, 0x51, 0xd8, 0x9b, 0x62, 0x0f, 0x47}};
+struct IFrcControl : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetCapabilities(FrcStageDescriptorV1 *stages,
+                                                      std::uint32_t capacity,
+                                                      std::uint32_t *count,
+                                                      std::uint32_t *total) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetActive(FrcActiveV1 *out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Validate(const FrcConfigV1 *config,
+                                               FrcValidationV1 *result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE BeginPreview(const FrcConfigV1 *config,
+                                                   FrcValidationV1 *result,
+                                                   std::uint32_t *previewId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Apply(std::uint32_t previewId,
+                                            FrcApplyV1 *result) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Cancel(std::uint32_t previewId) = 0;
+};
+
 // Creates the frame interpolation filter. The caller owns the returned reference.
 HRESULT createFilter(REFIID iid, void **out);
 // Creates the read-only property page. The caller owns the returned reference.

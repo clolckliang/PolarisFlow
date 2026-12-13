@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <dshow.h>
 #include <future>
 #include <new>
@@ -1544,6 +1545,102 @@ void algoApi() {
     algo->Release();
     check(h.filter->Stop(), "stop algorithm filter");
 }
+
+// CP-01: capabilities, revision checks, preview transactions and instance ids.
+void controlApi() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness first;
+    Harness second;
+    pfvr::IFrcControl *control = nullptr;
+    pfvr::IFrcControl *other = nullptr;
+    check(first.filter->QueryInterface(pfvr::frcControlId,
+                                       reinterpret_cast<void **>(&control)),
+          "control interface");
+    check(second.filter->QueryInterface(pfvr::frcControlId,
+                                        reinterpret_cast<void **>(&other)),
+          "second control interface");
+
+    pfvr::FrcStageDescriptorV1 stage{};
+    stage.size = 0;
+    std::uint32_t count = 0, total = 0;
+    check(control->GetCapabilities(&stage, 1, &count, &total), "capabilities");
+    require(count == 1 && total == 1, "one stage registered");
+    require(std::wcscmp(stage.stageId, L"frc") == 0 && stage.paramCount == 4,
+            "stage descriptor contents");
+
+    pfvr::FrcActiveV1 activeA{};
+    pfvr::FrcActiveV1 activeB{};
+    activeA.size = 0;
+    activeB.size = 0;
+    check(control->GetActive(&activeA), "active config");
+    check(other->GetActive(&activeB), "second active config");
+    require(activeA.revision >= 1 && activeA.config.instanceId != 0, "active revision/id");
+    require(activeA.config.instanceId != activeB.config.instanceId, "instances are isolated");
+    require(activeA.source == pfvr::frcSourceEnvironment, "environment reported as source");
+
+    pfvr::FrcConfigV1 config{};
+    config.size = sizeof(config);
+    config.instanceId = activeA.config.instanceId;
+    config.expectedRevision = activeA.revision;
+    config.enabled = 1;
+    config.radius = 99;
+    pfvr::FrcValidationV1 validation{};
+    validation.size = 0;
+    check(control->Validate(&config, &validation), "validate out of range");
+    require(validation.ok == 0 && std::wcsstr(validation.reason, L"radius") != nullptr,
+            "radius range rejected");
+
+    config.radius = activeA.config.radius;
+    config.expectedRevision = activeA.revision + 5;
+    check(control->Validate(&config, &validation), "validate stale");
+    require(validation.ok == 0 && std::wcsstr(validation.reason, L"stale") != nullptr,
+            "stale revision rejected");
+
+    config.expectedRevision = activeA.revision;
+    std::uint32_t preview = 0;
+    check(control->BeginPreview(&config, &validation, &preview), "begin preview");
+    require(validation.ok == 1 && preview != 0, "preview accepted");
+    pfvr::FrcApplyV1 applied{};
+    check(control->Apply(preview, &applied), "apply preview");
+    require(applied.ok == 1 && applied.revision == activeA.revision + 1, "same config applies");
+    check(control->Cancel(preview), "cancel applied preview");
+    check(control->Cancel(preview), "cancel is idempotent");
+
+    config.radius = activeA.config.radius == 8 ? 7 : activeA.config.radius + 1;
+    config.expectedRevision = applied.revision;
+    check(control->BeginPreview(&config, &validation, &preview), "begin changed preview");
+    require(validation.ok == 1 && validation.requiresReconnect == 1,
+            "changed config needs a rebuild");
+    check(control->Apply(preview, &applied), "apply changed preview");
+    require(applied.ok == 0 && applied.requiresReconnect == 1,
+            "changed config is not hot-applied");
+    pfvr::FrcActiveV1 after{};
+    after.size = 0;
+    check(control->GetActive(&after), "read active after failure");
+    require(after.revision == activeA.revision + 1 &&
+                after.config.radius == activeA.config.radius,
+            "failed apply keeps A");
+
+    // Stale apply: open a preview, bump the revision with another preview, then
+    // apply the old one.
+    config.radius = activeA.config.radius;
+    config.expectedRevision = after.revision;
+    std::uint32_t slowPreview = 0;
+    check(control->BeginPreview(&config, &validation, &slowPreview), "slow preview");
+    std::uint32_t fastPreview = 0;
+    check(control->BeginPreview(&config, &validation, &fastPreview), "fast preview");
+    check(control->Apply(fastPreview, &applied), "fast apply");
+    require(applied.ok == 1, "fast apply succeeds");
+    check(control->Apply(slowPreview, &applied), "stale apply");
+    require(applied.ok == 0 && std::wcsstr(applied.reason, L"stale") != nullptr,
+            "stale preview is rejected and keeps A");
+
+    control->Release();
+    other->Release();
+    check(first.filter->Stop(), "stop first control filter");
+    check(second.filter->Stop(), "stop second control filter");
+}
 } // namespace
 
 int main() {
@@ -1569,6 +1666,7 @@ int main() {
     perfApi();
     pairStatistics();
     algoApi();
+    controlApi();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");
