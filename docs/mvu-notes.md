@@ -57,3 +57,23 @@
 
 - `src/MotionBlockPyramid.cpp:420` 预测器；`:284` 一致性代价；`:497`–`738` 各类搜索；`:773` PseudoEPZSearch；`:1916` 发散遮挡掩码；`:1036` SearchMVs。
 - `src/SuperPyramid.cpp` 金字塔与 pel 平面；`src/MaskResize.cpp` 掩码升采样；`src/FlowFPS.cpp:158`–`190` 掩码与混合；`src/SCDetection.cpp` 切镜。
+
+## 7. 移植进度（2026-12-13）
+
+按 Codex 只读方案（`build-frc/codex-mvu-port.md`，本机 CLI 生成）落地了第一块：中值预测器 + 一致性代价 + lsad，全部由环境变量门控、默认关闭。关键单位换算：MVU 外部 `mvlambda=1000` 在 pel=2 下内部为 **250**（`nLambdaLevel = lambda / pel²`）；`lsad=400` 直接使用原始 8×8 Y SAD；首行 λ=0，预测器退化为左块。
+
+实现位置：`src/search.cpp`，开关 `POLARISFLOW_FRC_MVU=1`、`POLARISFLOW_FRC_MVLAMBDA`（外部语义，默认 1000）、`POLARISFLOW_FRC_LSAD`（默认 400）。
+
+在 320×180、balanced、radius 6 的实测（四组样片）：
+
+| 配置 | testsrc2 30→60 | testsrc2 24→60 | BBB | bikes |
+| --- | ---: | ---: | ---: | ---: |
+| 基线（MVU 关） | 30.910 | 31.668 | 34.127 | 27.020 |
+| 仅预测器（λ=0） | 30.921 | 31.708 | 34.127 | 27.022 |
+| λ=250，无 lsad | 30.739 | 31.663 | 34.238 | 27.050 |
+| λ=250，lsad=400 | 30.760 | 31.672 | 34.165 | 27.047 |
+| 首行 λ=0 + 细化修正后（λ=250/lsad=400） | 30.768 | 31.676 | 34.166 | 27.049 |
+
+结论：预测器本身中性偏正；一致性惩罚在真实素材上小涨（BBB +0.04、bikes +0.03），但 testsrc2 30→60 稳定下降约 0.14 dB，超过 Codex 建议的 0.05 dB 门槛，因此**保持实验开关、不改默认**。默认路径（开关关闭）的输出与测试保持原样（9/9）。
+
+下一步（mvu-02）：按 Codex 建议实现粗到细与最细层局部搜索（Hex2/UMH + pelsearch），在此之前不要继续加大 λ；同时补 `predictor_sad = max(邻居 SAD)` 与 `pnew` 的消融，避免把搜索策略与代价函数的收益混在一起。

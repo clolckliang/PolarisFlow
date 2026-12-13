@@ -6,6 +6,50 @@
 
 namespace polaris {
 namespace {
+bool mvuSearch() {
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    return getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_FRC_MVU") == 0 && required &&
+           std::atoi(buffer) != 0;
+#else
+    const char *env = std::getenv("POLARISFLOW_FRC_MVU");
+    return env && std::atoi(env) != 0;
+#endif
+}
+
+int mvuLambda() {
+    int value = 1000;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_FRC_MVLAMBDA") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_FRC_MVLAMBDA"))
+        value = std::atoi(env);
+#endif
+    return std::max(0, value);
+}
+
+int mvuLsad() {
+    int value = 400;
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    if (getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_FRC_LSAD") == 0 && required)
+        value = std::atoi(buffer);
+#else
+    if (const char *env = std::getenv("POLARISFLOW_FRC_LSAD"))
+        value = std::atoi(env);
+#endif
+    return std::max(0, value);
+}
+
+int median3(int a, int b, int c) {
+    return std::max(std::min(a, b), std::min(std::max(a, b), c));
+}
+
 int cells(int length, int stride) {
     if (stride != 4 && stride != block)
         throw std::invalid_argument("unsupported block stride");
@@ -21,13 +65,48 @@ Field direction(Size s, View a, View b, Search grid) {
             int w = std::min(s.width - x, block), h = std::min(s.height - y, block);
             int xmin = std::max(-grid.radius, -x), xmax = std::min(grid.radius, s.width - w - x);
             int ymin = std::max(-grid.radius, -y), ymax = std::min(grid.radius, s.height - h - y);
+            // MVUtensils-style median predictor and coherence cost (off by default).
+            const bool mvu = mvuSearch();
+            int lambda = mvu ? mvuLambda() / (pel * pel) : 0;
+            int px = 0, py = 0;
+            if (mvu) {
+                if (by == 0) {
+                    // MVU lets the median degenerate to the previous block on
+                    // the first row and disables the coherence term there.
+                    if (bx > 0) {
+                        px = result[bx - 1].x;
+                        py = result[bx - 1].y;
+                    }
+                    lambda = 0;
+                } else {
+                    int xs[3]{}, ys[3]{};
+                    auto addNeighbour = [&](int nx, int ny, int slot) {
+                        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows)
+                            return;
+                        if (ny == by && nx >= bx)
+                            return;
+                        const Motion &neighbour = result[ny * cols + nx];
+                        xs[slot] = neighbour.x;
+                        ys[slot] = neighbour.y;
+                    };
+                    addNeighbour(bx - 1, by, 0);
+                    addNeighbour(bx, by - 1, 1);
+                    addNeighbour(bx + 1, by - 1, 2);
+                    px = median3(xs[0], xs[1], xs[2]);
+                    py = median3(ys[0], ys[1], ys[2]);
+                }
+            }
             Motion best{0, 0, std::numeric_limits<int>::max()};
+            long long bestCost = std::numeric_limits<long long>::max();
             auto test = [&](int dx, int dy) {
                 // Split the absolute coordinate so negative odd vectors round toward -infinity.
                 int tx = (x * pel + dx) / pel, ty = (y * pel + dy) / pel;
                 int fx = (x * pel + dx) % pel, fy = (y * pel + dy) % pel;
+                if (tx < 0 || ty < 0 || tx + w + (fx ? 1 : 0) > s.width ||
+                    ty + h + (fy ? 1 : 0) > s.height)
+                    return;
                 int sad = 0;
-                for (int j = 0; j < h && sad <= best.sad; ++j) {
+                for (int j = 0; j < h && sad <= bestCost; ++j) {
                     const Byte *src = a.data() + (y + j) * s.width + x;
                     const Byte *dst = b.data() + (ty + j) * s.width + tx;
                     if (!fx && !fy) {
@@ -41,17 +120,42 @@ Field direction(Size s, View a, View b, Search grid) {
                         }
                     }
                 }
+                long long cost = sad;
+                if (mvu) {
+                    const long long ddx = dx - px, ddy = dy - py;
+                    cost += (static_cast<long long>(lambda) * (ddx * ddx + ddy * ddy)) >> 8;
+                }
                 int norm = dx * dx + dy * dy, old = best.x * best.x + best.y * best.y;
-                if (sad < best.sad ||
-                    (sad == best.sad &&
+                if (cost < bestCost ||
+                    (cost == bestCost &&
                      (norm < old ||
-                      (norm == old && (dy < best.y || (dy == best.y && dx < best.x))))))
+                      (norm == old && (dy < best.y || (dy == best.y && dx < best.x)))))) {
                     best = {dx, dy, sad};
+                    bestCost = cost;
+                }
             };
+            if (mvu) {
+                test(std::clamp(px, xmin * pel, xmax * pel),
+                     std::clamp(py, ymin * pel, ymax * pel));
+                // MVUtensils scales lambda down when the predictor already
+                // matches badly, so occlusions and new detail keep their vectors.
+                if (const int lsad = mvuLsad(); lsad > 0) {
+                    const double scale =
+                        double(lsad) / std::max<double>(lsad + (best.sad >> 1), 1.0);
+                    lambda = int(double(lambda) * scale * scale);
+                }
+            }
+            Motion integerBest{0, 0, std::numeric_limits<int>::max()};
             for (int dy = ymin; dy <= ymax; ++dy)
-                for (int dx = xmin; dx <= xmax; ++dx)
+                for (int dx = xmin; dx <= xmax; ++dx) {
+                    const Motion before = best;
                     test(dx * pel, dy * pel);
-            if (pel == 2 && best.sad > 0) {
+                    if (best.x != before.x || best.y != before.y || best.sad != before.sad)
+                        integerBest = best;
+                }
+            if (integerBest.sad == std::numeric_limits<int>::max())
+                integerBest = {0, 0, 0};
+            if (pel == 2) {
                 // On repeated patterns the integer winner may be far from a true subpixel pan.
                 auto refine = [&](Motion center) {
                     for (int dy = std::max(2 * ymin, center.y - 1);
@@ -61,10 +165,16 @@ Field direction(Size s, View a, View b, Search grid) {
                             if (dy != center.y || dx != center.x)
                                 test(dx, dy);
                 };
-                const Motion integer = best;
-                refine(integer);
-                if (integer.x || integer.y)
-                    refine({0, 0, 0});
+                if (mvu) {
+                    refine(integerBest);
+                    if (integerBest.x || integerBest.y)
+                        refine({0, 0, 0});
+                    refine({px, py, 0});
+                } else if (best.sad > 0) {
+                    refine(best);
+                    if (best.x || best.y)
+                        refine({0, 0, 0});
+                }
             }
             result.push_back(best);
         }
