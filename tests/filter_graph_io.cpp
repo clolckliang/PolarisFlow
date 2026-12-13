@@ -556,11 +556,12 @@ std::vector<Byte> frame(int seed) {
     return out;
 }
 
-AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667) {
+AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667,
+                        int stride = 0) {
     std::memset(&header, 0, sizeof(header));
     header.bmiHeader.biWidth = 320;
     header.bmiHeader.biHeight = 180;
-    header.bmiHeader.biSizeImage = 320 * 180 * 3 / 2;
+    header.bmiHeader.biSizeImage = stride ? stride * 180 * 3 / 2 : 320 * 180 * 3 / 2;
     header.AvgTimePerFrame = average;
     AM_MEDIA_TYPE type{};
     type.majortype = MEDIATYPE_Video;
@@ -573,7 +574,8 @@ AM_MEDIA_TYPE mediaType(VIDEOINFOHEADER &header, REFERENCE_TIME average = 416667
 
 // Builds one graph, pushes `count` frames and returns what the sink saw.
 Recorder runGraph(int count, bool passthrough, bool flushAfter,
-                  pfvr::FrcCounters *counters = nullptr, REFERENCE_TIME average = 416667) {
+                  pfvr::FrcCounters *counters = nullptr, REFERENCE_TIME average = 416667,
+                  int stride = 0) {
     Recorder recorder;
     IGraphBuilder *graph = nullptr;
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
@@ -586,7 +588,7 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     check(graph->AddFilter(sink, L"sink"), "add sink");
 
     VIDEOINFOHEADER header{};
-    AM_MEDIA_TYPE type = mediaType(header, average);
+    AM_MEDIA_TYPE type = mediaType(header, average, stride);
     IPin *output = nullptr;
     IPin *input = nullptr;
     IPin *sinkPin = nullptr;
@@ -604,6 +606,18 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     const auto push = [&](int index) {
         auto *sample = new Sample;
         sample->buffer = frame(index);
+        if (stride > 320) {
+            // Pad luma and chroma rows the way a hardware decoder does.
+            std::vector<Byte> padded(std::size_t(stride) * 180 * 3 / 2);
+            for (int y = 0; y < 180; ++y)
+                std::memcpy(padded.data() + std::size_t(y) * stride,
+                            sample->buffer.data() + std::size_t(y) * 320, 320);
+            const Byte *uv = sample->buffer.data() + std::size_t(320) * 180;
+            Byte *targetUV = padded.data() + std::size_t(stride) * 180;
+            for (int y = 0; y < 90; ++y)
+                std::memcpy(targetUV + std::size_t(y) * stride, uv + std::size_t(y) * 320, 320);
+            sample->buffer = std::move(padded);
+        }
         sample->actual = long(sample->buffer.size());
         sample->start = REFERENCE_TIME(index) * 416667;
         sample->stop = sample->start + 416667;
@@ -643,6 +657,18 @@ Recorder runGraph(int count, bool passthrough, bool flushAfter,
     sink->Release();
     graph->Release();
     return recorder;
+}
+
+std::vector<Byte> unpack(const std::vector<Byte> &padded, int stride) {
+    std::vector<Byte> packed(std::size_t(320) * 180 * 3 / 2);
+    for (int y = 0; y < 180; ++y)
+        std::memcpy(packed.data() + std::size_t(y) * 320,
+                    padded.data() + std::size_t(y) * stride, 320);
+    const Byte *uv = padded.data() + std::size_t(stride) * 180;
+    Byte *targetUV = packed.data() + std::size_t(320) * 180;
+    for (int y = 0; y < 90; ++y)
+        std::memcpy(targetUV + std::size_t(y) * 320, uv + std::size_t(y) * stride, 320);
+    return packed;
 }
 
 void passthroughGraph() {
@@ -722,6 +748,25 @@ void fractionalRate() {
         require(step == 166833 || step == 166834, "59.94 stamps are 1001/60000 apart");
     }
 }
+
+// Hardware decoders hand over row-padded NV12; the filter must accept it and
+// deliver padded frames while computing on packed ones.
+void paddedInput() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    pfvr::FrcCounters counters{};
+    const auto padded = runGraph(24, false, false, &counters, 416667, 384);
+    const auto packed = runGraph(24, false, false, nullptr, 416667, 0);
+    require(padded.records.size() == packed.records.size(),
+            "padded input keeps the frame count");
+    require(counters.framesIn == 24 && counters.framesOut == 60, "padded input counters");
+    for (std::size_t i = 0; i < padded.records.size(); ++i) {
+        require(padded.records[i].start == packed.records[i].start,
+                "padded input keeps timestamps");
+        require(unpack(padded.records[i].data, 384) == packed.records[i].data,
+                "padded input rounds trips through the pipeline");
+    }
+}
 } // namespace
 
 int main() {
@@ -730,6 +775,7 @@ int main() {
     interpolationGraph();
     flushGraph();
     fractionalRate();
+    paddedInput();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

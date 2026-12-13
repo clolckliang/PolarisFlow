@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <dvdmedia.h>
 #include <memory>
 #include <new>
 #include <olectl.h>
@@ -36,31 +37,78 @@ std::wstring widen(const char *text) {
     return out;
 }
 
+// A rejected connection is otherwise invisible in the player; record the type.
+void noteRejectedType(const AM_MEDIA_TYPE *type) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, path))
+        return;
+    StringCchCatW(path, MAX_PATH, L"PolarisFlowFRC-play.log");
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path, L"a, ccs=UTF-8") != 0 || !file)
+        return;
+    if (!type) {
+        std::fwprintf(file, L"reject: null media type\n");
+    } else {
+        int width = 0, height = 0, image = 0;
+        if (type->pbFormat && type->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+            const auto *header = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat);
+            width = int(header->bmiHeader.biWidth);
+            height = int(header->bmiHeader.biHeight);
+            image = int(header->bmiHeader.biSizeImage);
+        }
+        std::fwprintf(file,
+                      L"reject: major=%08lX subtype=%08lX format=%08lX cb=%lu "
+                      L"size=%dx%d image=%d\n",
+                      type->majortype.Data1, type->subtype.Data1, type->formattype.Data1,
+                      static_cast<unsigned long>(type->cbFormat), width, height, image);
+    }
+    std::fclose(file);
+}
+
 struct Format {
     Size size{0, 0};
+    int stride = 0; // bytes per plane row; >= size.width when the decoder pads
     bool valid = false;
-    int bytes() const { return size.bytes(); }
+    int packed() const { return size.bytes(); }
+    int buffer() const { return stride * size.height * 3 / 2; }
+    bool padded() const { return stride != size.width; }
 };
 
 bool parseFormat(const AM_MEDIA_TYPE *type, Format &out, Rate &source) {
     out = {};
     if (!type || type->majortype != MEDIATYPE_Video || type->subtype != MEDIASUBTYPE_NV12)
         return false;
-    if (type->formattype != FORMAT_VideoInfo || !type->pbFormat ||
-        type->cbFormat < sizeof(VIDEOINFOHEADER))
+    VIDEOINFOHEADER header{};
+    if (type->formattype == FORMAT_VideoInfo && type->pbFormat &&
+        type->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+        header = *reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat);
+    } else if (type->formattype == FORMAT_VideoInfo2 && type->pbFormat &&
+               type->cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+        const auto *wide = reinterpret_cast<const VIDEOINFOHEADER2 *>(type->pbFormat);
+        header.bmiHeader = wide->bmiHeader;
+        header.AvgTimePerFrame = wide->AvgTimePerFrame;
+    } else {
         return false;
-    const auto *header = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat);
+    }
     try {
-        const Size size{int(header->bmiHeader.biWidth), int(header->bmiHeader.biHeight)};
-        const int bytes = size.bytes();
-        if (header->bmiHeader.biSizeImage && int(header->bmiHeader.biSizeImage) != bytes)
+        const Size size{int(header.bmiHeader.biWidth), int(header.bmiHeader.biHeight)};
+        int stride = size.width;
+        const int image = int(header.bmiHeader.biSizeImage);
+        if (image > 0) {
+            const int rows = size.height * 3 / 2;
+            if (!rows || image % rows)
+                return false;
+            stride = image / rows;
+        }
+        if (stride < size.width || stride % 2)
             return false;
         out.size = size;
+        out.stride = stride;
         out.valid = true;
     } catch (...) {
         return false;
     }
-    const double average = double(header->AvgTimePerFrame);
+    const double average = double(header.AvgTimePerFrame);
     // Keep the common fractional rates exact instead of rounding to 24/30 fps.
     static const struct {
         double fps;
@@ -155,7 +203,10 @@ class PinBase : public IPin {
     HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE *type) override {
         Format format;
         Rate source;
-        return parseFormat(type, format, source) ? S_OK : S_FALSE;
+        if (parseFormat(type, format, source))
+            return S_OK;
+        noteRejectedType(type);
+        return S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes **out) override;
     HRESULT STDMETHODCALLTYPE QueryInternalConnections(IPin **, ULONG *) override {
@@ -240,17 +291,26 @@ class OutputPin final : public PinBase {
     HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE *type) override {
         Format format;
         Rate source;
-        return parseFormat(type, format, source) ? S_OK : S_FALSE;
+        if (parseFormat(type, format, source))
+            return S_OK;
+        noteRejectedType(type);
+        return S_FALSE;
     }
 
     HRESULT deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end);
     HRESULT forward(IMediaSample *sample);
     void beginStream();
     void endStream();
+    void setGeometry(int width, int height, int stride) {
+        width_ = width;
+        height_ = height;
+        stride_ = stride;
+    }
 
   private:
     IMemInputPin *sink_ = nullptr;
     IMemAllocator *allocator_ = nullptr;
+    int width_ = 0, height_ = 0, stride_ = 0;
 };
 
 class Filter final : public IBaseFilter {
@@ -314,6 +374,7 @@ class Filter final : public IBaseFilter {
     std::unique_ptr<Matcher> matcher_;
     std::wstring backend_ = L"cpu";
     Format format_;
+    Frame packed_;
     Rate source_{24, 1}, target_{60, 1};
     std::unique_ptr<frc::Pipeline> pipeline_;
     bool flushing_ = false;
@@ -375,8 +436,10 @@ HRESULT PinBase::ReceiveConnection(IPin *other, const AM_MEDIA_TYPE *type) {
     if (peer_)
         return VFW_E_ALREADY_CONNECTED;
     const HRESULT hr = owner_->configure(type);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        noteRejectedType(type);
         return hr;
+    }
     attach(other, type);
     return S_OK;
 }
@@ -488,8 +551,10 @@ HRESULT InputPin::connectUpstream(IPin *other, const AM_MEDIA_TYPE *type) {
     if (peer())
         return VFW_E_ALREADY_CONNECTED;
     const HRESULT configured = owner()->configure(type);
-    if (FAILED(configured))
+    if (FAILED(configured)) {
+        noteRejectedType(type);
         return configured;
+    }
     const HRESULT hr = other->ReceiveConnection(this, type);
     if (FAILED(hr))
         return hr;
@@ -514,8 +579,10 @@ HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
         return VFW_E_ALREADY_CONNECTED;
     Format format;
     Rate source;
-    if (!parseFormat(type, format, source))
+    if (!parseFormat(type, format, source)) {
+        noteRejectedType(type);
         return VFW_E_TYPE_NOT_ACCEPTED;
+    }
     HRESULT hr = other->ReceiveConnection(this, type);
     if (FAILED(hr))
         return hr;
@@ -527,7 +594,7 @@ HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
     }
     IMemAllocator *allocator = nullptr;
     hr = sink->GetAllocator(&allocator);
-    ALLOCATOR_PROPERTIES props{2, long(format.size.bytes()), 1, 0};
+    ALLOCATOR_PROPERTIES props{2, long(format.buffer()), 1, 0};
     ALLOCATOR_PROPERTIES actual{};
     if (SUCCEEDED(hr) && allocator) {
         hr = allocator->SetProperties(&props, &actual);
@@ -545,6 +612,7 @@ HRESULT OutputPin::connectDownstream(IPin *other, const AM_MEDIA_TYPE *type) {
     }
     allocator_ = allocator;
     sink_ = sink;
+    setGeometry(format.size.width, format.size.height, format.stride);
     attach(other, type);
     owner()->configure(type);
     return S_OK;
@@ -580,12 +648,26 @@ HRESULT OutputPin::deliver(View bytes, REFERENCE_TIME start, REFERENCE_TIME end)
     if (FAILED(hr))
         return hr;
     BYTE *target = nullptr;
-    if (SUCCEEDED(sample->GetPointer(&target)) && target)
-        std::memcpy(target, bytes.data(), bytes.size());
+    if (SUCCEEDED(sample->GetPointer(&target)) && target && width_ > 0) {
+        if (stride_ == width_) {
+            std::memcpy(target, bytes.data(), bytes.size());
+        } else {
+            // The decoder pads rows; the pipeline works on packed frames.
+            const BYTE *source = bytes.data();
+            for (int y = 0; y < height_; ++y)
+                std::memcpy(target + std::size_t(y) * stride_,
+                            source + std::size_t(y) * width_, width_);
+            const BYTE *sourceUV = source + std::size_t(width_) * height_;
+            BYTE *targetUV = target + std::size_t(stride_) * height_;
+            for (int y = 0; y < height_ / 2; ++y)
+                std::memcpy(targetUV + std::size_t(y) * stride_,
+                            sourceUV + std::size_t(y) * width_, width_);
+        }
+    }
     else
         hr = E_FAIL;
     if (SUCCEEDED(hr)) {
-        sample->SetActualDataLength(long(bytes.size()));
+        sample->SetActualDataLength(long(std::size_t(stride_) * height_ * 3 / 2));
         sample->SetTime(&start, &end);
         sample->SetSyncPoint(TRUE);
         sample->SetPreroll(FALSE);
@@ -863,8 +945,10 @@ HRESULT Filter::QueryInterface(REFIID iid, void **out) {
 HRESULT Filter::configure(const AM_MEDIA_TYPE *type) {
     Format format;
     Rate source{24, 1};
-    if (!parseFormat(type, format, source))
+    if (!parseFormat(type, format, source)) {
+        noteRejectedType(type);
         return VFW_E_TYPE_NOT_ACCEPTED;
+    }
     if (format_.valid && (format_.size.width != format.size.width ||
                           format_.size.height != format.size.height))
         return VFW_E_TYPE_NOT_ACCEPTED;
@@ -920,10 +1004,24 @@ HRESULT Filter::onSample(IMediaSample *sample) {
     BYTE *data = nullptr;
     if (FAILED(sample->GetPointer(&data)) || !data)
         return E_FAIL;
-    if (sample->GetActualDataLength() < long(format_.bytes()))
+    if (sample->GetActualDataLength() < long(format_.buffer()))
         return S_FALSE;
     const REFERENCE_TIME span = duration();
-    pipeline_->push(View(data, std::size_t(format_.bytes())),
+    const BYTE *source = data;
+    if (format_.padded()) {
+        const int w = format_.size.width, h = format_.size.height;
+        packed_.resize(std::size_t(format_.packed()));
+        for (int y = 0; y < h; ++y)
+            std::memcpy(packed_.data() + std::size_t(y) * w,
+                        data + std::size_t(y) * format_.stride, w);
+        const BYTE *uv = data + std::size_t(format_.stride) * h;
+        BYTE *targetUV = packed_.data() + std::size_t(w) * h;
+        for (int y = 0; y < h / 2; ++y)
+            std::memcpy(targetUV + std::size_t(y) * w,
+                        uv + std::size_t(y) * format_.stride, w);
+        source = packed_.data();
+    }
+    pipeline_->push(View(source, std::size_t(format_.packed())),
                     [&](const frc::Slot &slot, View frame) {
                         if (FAILED(output_->deliver(frame, slot.stamp, slot.stamp + span)))
                             ++dropped_;

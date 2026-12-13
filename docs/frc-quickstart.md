@@ -28,6 +28,8 @@
 
 如果片源是 10-bit（HEVC 常见），LAV 默认输出 **P010**，滤镜只接受 NV12，连接会被拒绝，播放器会直接跳过它——表现就是滤镜列表里看不到 PolarisFlow FRC。请在 LAV 视频解码器的 **Output Formats** 里取消 `P010`/`P016`、勾选 `NV12`，再重新播放。10-bit/HDR 的直通属于后续阶段。
 
+解码器给出的 NV12 常带行对齐（例如宽度 1920、步长 2048），滤镜会按 `biSizeImage` 还原步长，内部转成紧密排列再计算，输出时再按同样步长写回；`FORMAT_VideoInfo` 与 `FORMAT_VideoInfo2` 都接受。协商仍然失败时，原因会写进 `%TEMP%\PolarisFlowFRC-play.log`（格式类型、尺寸、`biSizeImage`）。
+
 ## 4. 开启插帧
 
 在启动播放器的同一个终端里设置环境变量：
