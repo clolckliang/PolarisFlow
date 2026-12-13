@@ -12,6 +12,7 @@
 #include <dshow.h>
 #include <future>
 #include <new>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -1374,6 +1375,13 @@ void diagnosticsApi() {
     check(diag->GetRecordText(0, 0, record.data(), recordRequired, &recordRequired),
           "record json copy");
     require(record.find(L"\"events\"") != std::wstring::npos, "record json has events");
+    std::uint32_t replayRequired = 0;
+    check(diag->GetRecordReplayText(0, nullptr, 0, &replayRequired), "replay text size");
+    std::wstring replay(replayRequired, L'\0');
+    check(diag->GetRecordReplayText(0, replay.data(), replayRequired, &replayRequired),
+          "replay text copy");
+    require(replay.rfind(L"version 1", 0) == 0, "replay text starts with version");
+    require(replay.find(L"events ") != std::wstring::npos, "replay text has event count");
 
     std::uint32_t csvRequired = 0;
     check(diag->GetTimelineText(1, nullptr, 0, &csvRequired), "timeline csv size");
@@ -1382,6 +1390,74 @@ void diagnosticsApi() {
     require(csv.find(L"start_ms") != std::wstring::npos, "timeline csv header");
     diag->Release();
     check(h.filter->Stop(), "stop diagnostics filter");
+}
+
+// OSD-03: replay the recorded segment/flush boundaries into a clean graph.
+void diagnosticsReplay() {
+    _putenv_s("POLARISFLOW_FRC", "1");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
+    Harness source;
+    source.push(64, 0);
+    source.push(64, 416667);
+    check(source.input->BeginFlush(), "source flush begin");
+    check(source.input->EndFlush(), "source flush end");
+    source.push(64, 1250000);
+    source.push(64, 1666667);
+    pfvr::IFrcDiag *diag = nullptr;
+    check(source.filter->QueryInterface(pfvr::frcDiagId, reinterpret_cast<void **>(&diag)),
+          "source diagnostics");
+    check(diag->MarkNow(), "source mark");
+    std::uint32_t required = 0;
+    check(diag->GetRecordReplayText(0, nullptr, 0, &required), "replay size");
+    std::wstring replay(required, L'\0');
+    check(diag->GetRecordReplayText(0, replay.data(), required, &required), "replay copy");
+    require(replay.rfind(L"version 1", 0) == 0, "replay starts with version");
+
+    Harness target;
+    target.push(64, 0);
+    bool flushBegin = false;
+    bool flushEnd = false;
+    REFERENCE_TIME nextStart = 500000;
+    std::wistringstream lines(replay);
+    std::wstring line;
+    while (std::getline(lines, line)) {
+        unsigned long long offset = 0;
+        unsigned type = 0;
+        long long a = 0, b = 0;
+        if (swscanf_s(line.c_str(), L"event %llu %u %lld %lld", &offset, &type, &a, &b) != 4)
+            continue;
+        if (type == 1) {
+            check(target.input->NewSegment(static_cast<REFERENCE_TIME>(a), 0, double(b) / 1000.0),
+                  "replay segment");
+        } else if (type == 3) {
+            check(target.input->BeginFlush(), "replay flush begin");
+            flushBegin = true;
+        } else if (type == 4) {
+            check(target.input->EndFlush(), "replay flush end");
+            target.push(64, nextStart);
+            nextStart += 416667;
+            flushEnd = true;
+        }
+    }
+    require(flushBegin && flushEnd, "replay contains flush boundaries");
+    std::uint32_t count = 0, sourceTotal = 0;
+    check(diag->GetTimeline(nullptr, 0, &count, &sourceTotal), "source timeline");
+    require(sourceTotal >= 2, "source record spans two segments");
+    diag->Release();
+
+    pfvr::IFrcDiag *targetDiag = nullptr;
+    check(target.filter->QueryInterface(pfvr::frcDiagId, reinterpret_cast<void **>(&targetDiag)),
+          "target diagnostics");
+    std::uint32_t targetTotal = 0;
+    check(targetDiag->GetTimeline(nullptr, 0, &count, &targetTotal), "target timeline");
+    std::vector<pfvr::FrcSegmentV1> segments(targetTotal);
+    check(targetDiag->GetTimeline(segments.data(), targetTotal, &count, &targetTotal),
+          "target segments");
+    require(targetTotal >= 2, "replay creates the second segment");
+    require(segments[0].flags == 2, "replay closes the first segment on flush");
+    targetDiag->Release();
+    check(source.filter->Stop(), "stop source");
+    check(target.filter->Stop(), "stop target");
 }
 } // namespace
 
@@ -1404,6 +1480,7 @@ int main() {
     eosAfterRejection();
     snapshotApi();
     diagnosticsApi();
+    diagnosticsReplay();
     CoUninitialize();
     _putenv_s("POLARISFLOW_FRC", "");
     _putenv_s("POLARISFLOW_FRC_GPU", "");

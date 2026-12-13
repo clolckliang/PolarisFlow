@@ -286,6 +286,22 @@ std::wstring diagText(pfvr::IFrcDiag *diag, std::uint32_t format, int record) {
     return text;
 }
 
+std::wstring replayText(pfvr::IFrcDiag *diag, std::uint32_t index) {
+    if (!diag)
+        return L"";
+    std::uint32_t required = 0;
+    HRESULT hr = diag->GetRecordReplayText(index, nullptr, 0, &required);
+    if (FAILED(hr) || !required)
+        return L"";
+    std::wstring text(required, L'\0');
+    hr = diag->GetRecordReplayText(index, text.data(), required, &required);
+    if (FAILED(hr))
+        return L"";
+    if (required && text.size() >= required)
+        text.resize(required - 1);
+    return text;
+}
+
 void exportDiagWindow(bool csv) {
     if (!g_diagWindow || !g_diagWindow->diag)
         return;
@@ -320,6 +336,9 @@ void exportDiagWindow(bool csv) {
         joined += L"]}";
     }
     const bool recordsOk = writeUtf8(g_diagWindow->prefix + L"-window-records" + suffix, joined);
+    if (records > 0)
+        writeUtf8(g_diagWindow->prefix + L"-window-replay.txt",
+                  replayText(g_diagWindow->diag, 0));
     g_diagWindow->status = timelineOk && recordsOk ? L"exported" : L"export failed";
     InvalidateRect(g_diagWindow->hwnd, nullptr, TRUE);
 }

@@ -118,6 +118,11 @@ struct IFrcDiag : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetRecordText(std::uint32_t index, std::uint32_t format,
                                                     wchar_t *buffer, std::uint32_t chars,
                                                     std::uint32_t *required) = 0;
+    // Normalized, replayable text: offsets relative to the record start plus
+    // segment parameters. No paths, titles or media content.
+    virtual HRESULT STDMETHODCALLTYPE GetRecordReplayText(std::uint32_t index, wchar_t *buffer,
+                                                          std::uint32_t chars,
+                                                          std::uint32_t *required) = 0;
     // Manual mark: captures roughly the previous/next five seconds of events.
     virtual HRESULT STDMETHODCALLTYPE MarkNow() = 0;
 };

@@ -726,6 +726,9 @@ class Filter final : public IBaseFilter,
     HRESULT STDMETHODCALLTYPE GetRecordText(std::uint32_t index, std::uint32_t format,
                                             wchar_t *buffer, std::uint32_t chars,
                                             std::uint32_t *required) override;
+    HRESULT STDMETHODCALLTYPE GetRecordReplayText(std::uint32_t index, wchar_t *buffer,
+                                                  std::uint32_t chars,
+                                                  std::uint32_t *required) override;
     HRESULT STDMETHODCALLTYPE MarkNow() override;
 
     HRESULT onSample(IMediaSample *sample);
@@ -2016,6 +2019,52 @@ HRESULT Filter::GetRecordText(std::uint32_t index, std::uint32_t format, wchar_t
             }
         } else {
             text = diagRecordJson(record);
+        }
+    }
+    const std::uint32_t needed = static_cast<std::uint32_t>(text.size() + 1);
+    if (required)
+        *required = needed;
+    if (!buffer)
+        return S_OK;
+    if (chars < needed)
+        return E_OUTOFMEMORY;
+    std::memcpy(buffer, text.c_str(), needed * sizeof(wchar_t));
+    return S_OK;
+}
+
+HRESULT Filter::GetRecordReplayText(std::uint32_t index, wchar_t *buffer, std::uint32_t chars,
+                                    std::uint32_t *required) {
+    std::wstring text;
+    {
+        const std::uint64_t now = diagNowMs();
+        std::lock_guard<std::mutex> lock(diagLock_);
+        if (diagCapture_ && now > diagCaptureEnd_)
+            diagFinalizeLocked(now);
+        if (index >= diagRecords_.size())
+            return E_INVALIDARG;
+        const DiagRecord &record = diagRecords_[index];
+        wchar_t header[512]{};
+        swprintf_s(header,
+                   L"version 1\nreason %u\nsegment path=%u bits=%u rate=%.3f flags=%u "
+                   L"in=%llu out=%llu rejected=%llu failed=%llu cancelled=%llu late_max_us=%lld\n"
+                   L"events %u\n",
+                   record.reason, record.segment.path, record.segment.bits, record.segment.rate,
+                   record.segment.flags,
+                   static_cast<unsigned long long>(record.segment.framesIn),
+                   static_cast<unsigned long long>(record.segment.framesOut),
+                   static_cast<unsigned long long>(record.segment.rejected),
+                   static_cast<unsigned long long>(record.segment.failed),
+                   static_cast<unsigned long long>(record.segment.cancelled),
+                   static_cast<long long>(record.segment.lateMaxUs),
+                   static_cast<unsigned int>(record.events.size()));
+        text = header;
+        for (const DiagEvent &event : record.events) {
+            const std::uint64_t offset = event.qpcMs > record.t0 ? event.qpcMs - record.t0 : 0;
+            wchar_t line[160]{};
+            swprintf_s(line, L"event %llu %u %lld %lld\n",
+                       static_cast<unsigned long long>(offset), event.type,
+                       static_cast<long long>(event.a), static_cast<long long>(event.b));
+            text += line;
         }
     }
     const std::uint32_t needed = static_cast<std::uint32_t>(text.size() + 1);
