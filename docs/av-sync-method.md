@@ -149,6 +149,8 @@ PresentMon 行数约为交付帧数的 2 倍（混入播放器 UI/合成呈现�
 
 匹配器现在带合成数据自检：`python tools/pm_av_compare.py --selftest`。测试构造 10 次白闪、每帧两次 8.33 ms 间隔的 Present、已知 25 ms 视频延迟，匹配器恢复出 10 个唯一候选、均值 28 ms（在 ±5 ms 容差内）。自检只验证匹配逻辑与窗口/歧义处理，**不验证真实帧身份**。
 
+**减少重绘实验（负面）**：MPCVR 暴露 `IExFilterConfig::Flt_SetBool("lessRedraws")`，包装器通过 `POLARISFLOW_FRC_LESS_REDRAWS=1` 在内层创建后调用（日志 `connect: inner lessRedraws hr=0x00000000` 证明生效）。实测 PresentMon 仍是 120 Hz 节奏（约 115 行/秒 vs 60 帧/秒交付），没有把每帧降为一次 Present，因此不能借此解决帧身份。该开关保留为实验项（默认关闭）。
+
 ## 4. 复现脚本（构建目录，未入库）
 
 - `build-frc/capture_audio.py`：loopback 录音并写 `epoch`。

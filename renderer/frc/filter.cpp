@@ -29,6 +29,21 @@ using namespace polaris;
 
 enum class SinkResult { Delivered, Rejected, Failed, Cancelled };
 
+// MPC-VR's filter control interface (Include/FilterInterfaces.h). Only the
+// prefix up to Flt_SetBool is declared; the vtable order matches the vendor
+// header so the call is safe without linking against the submodule.
+constexpr GUID iidExFilterConfig = {
+    0x37cbdf10, 0xd65e, 0x4e5a, {0x8f, 0x37, 0x40, 0xe0, 0xc8, 0xea, 0x16, 0x95}};
+struct IExFilterConfigLike : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Flt_GetBool(LPCSTR, bool *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Flt_GetInt(LPCSTR, int *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Flt_GetInt64(LPCSTR, __int64 *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Flt_GetDouble(LPCSTR, double *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Flt_GetString(LPCSTR, LPWSTR *, unsigned *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Flt_GetBin(LPCSTR, LPVOID *, unsigned *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Flt_SetBool(LPCSTR, bool) = 0;
+};
+
 // Players look external filters up by pin name; "In"/"Out" is what ffdshow and
 // most transform filters use, and PotPlayer appears to expect it.
 constexpr wchar_t pinIn[] = L"In";
@@ -686,6 +701,7 @@ class Filter final : public IBaseFilter {
     void forwardState(FILTER_STATE state);
     void pace(REFERENCE_TIME media, std::uint64_t gen);
     void ensureDestination();
+    void applyInnerOptions();
 #endif
     bool cancelled(std::uint64_t gen) const {
         return flushing_.load() || generation_.load() != gen;
@@ -1731,6 +1747,7 @@ HRESULT Filter::ensureInner() {
     if (FAILED(inner_->QueryInterface(IID_IVideoWindow,
                                       reinterpret_cast<void **>(&innerWindow_))))
         innerWindow_ = nullptr;
+    applyInnerOptions();
     if (std::getenv("POLARISFLOW_FRC_INNER_GRAPH") && graph_) {
         if (SUCCEEDED(graph_->AddFilter(inner_, L"PolarisFlow MPCVR"))) {
             innerInGraph_ = true;
@@ -1745,6 +1762,24 @@ HRESULT Filter::ensureInner() {
     if (state_ != State_Stopped)
         forwardState(state_);
     return S_OK;
+}
+
+void Filter::applyInnerOptions() {
+    if (!inner_)
+        return;
+    char flag[8]{};
+    size_t needed = 0;
+    if (getenv_s(&needed, flag, sizeof flag, "POLARISFLOW_FRC_LESS_REDRAWS") != 0 || flag[0] != '1')
+        return;
+    IExFilterConfigLike *config = nullptr;
+    if (SUCCEEDED(inner_->QueryInterface(iidExFilterConfig, reinterpret_cast<void **>(&config))) &&
+        config) {
+        const HRESULT hr = config->Flt_SetBool("lessRedraws", true);
+        noteConnect(L"inner lessRedraws", hr);
+        config->Release();
+    } else {
+        noteEvent(L"renderer: inner lessRedraws unavailable");
+    }
 }
 
 HRESULT Filter::findInnerInput() {
@@ -2562,4 +2597,3 @@ HRESULT createPage(REFIID iid, void **out) {
     return hr;
 }
 } // namespace pfvr
-
