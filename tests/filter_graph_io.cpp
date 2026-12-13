@@ -2062,6 +2062,10 @@ void controlChannel() {
         require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetDiag, response) &&
                     response.status == 0 && response.segments >= 1,
                 "channel answers diagnostic counts");
+        require(pfvr::channelQuery(pid, instanceId, pfvr::channelGetAlgo, response) &&
+                    response.status == 0 && (response.algo.valid & 1) != 0,
+                "channel answers the algorithm snapshot");
+        require((response.algo.valid & 32) == 0, "ROI freeze stays unsupported");
         pfvr::ChannelSession session;
         require(session.open(pid, instanceId), "diagnostic session opens");
         pfvr::ChannelResponse exported{};

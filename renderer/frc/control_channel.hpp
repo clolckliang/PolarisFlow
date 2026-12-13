@@ -16,7 +16,7 @@ namespace pfvr {
 // the same transaction as IFrcControl (BeginPreview/Apply/Cancel); previews
 // created on a connection are cancelled when that connection closes.
 constexpr std::uint32_t channelMagic = 0x50464350; // PFCP
-constexpr std::uint32_t channelVersion = 3;
+constexpr std::uint32_t channelVersion = 4;
 enum ChannelCommand : std::uint32_t {
     channelGetActive = 1,
     channelGetHealth = 2,
@@ -26,6 +26,7 @@ enum ChannelCommand : std::uint32_t {
     channelCancel = 6,
     channelGetDiag = 7,
     channelExportDiag = 8,
+    channelGetAlgo = 9,
 };
 struct ChannelRequest {
     std::uint32_t magic = channelMagic;
@@ -52,6 +53,7 @@ struct ChannelResponse {
     FrcOsdStateV1 osd{};
     FrcValidationV1 validation{};
     FrcApplyV1 apply{};
+    FrcAlgoSnapshotV1 algo{};
     wchar_t path[260] = L"";
 };
 

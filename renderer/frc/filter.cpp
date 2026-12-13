@@ -2713,6 +2713,9 @@ void Filter::startChannel() {
             } else if (request.command == pfvr::channelGetOsd) {
                 response.osd.size = sizeof(response.osd);
                 GetOsdState(&response.osd);
+            } else if (request.command == pfvr::channelGetAlgo) {
+                response.algo.size = sizeof(response.algo);
+                Read(&response.algo);
             } else if (request.command == pfvr::channelBeginPreview) {
                 pfvr::FrcConfigV1 config{};
                 config.size = sizeof(config);

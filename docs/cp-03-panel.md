@@ -65,11 +65,12 @@ CTest 现有 10 项（新增 `panel-selftest`）。
 
 - 管道名：`\\.\pipe\PolarisFlow-<pid>-<instanceId>`，每个实例一个服务端线程；
 - 协议 `PFCP` v1：固定 `ChannelRequest {magic,version,command}` → `ChannelResponse {status,active,health,osd}`；
-- 命令：`1 GetActive`、`2 GetHealth`、`3 GetOsdState`、`7 GetDiag`（分段/记录计数）、`8 ExportDiag`（JSON/CSV）；未知命令返回 `status=1`；
+- 命令：`1 GetActive`、`2 GetHealth`、`3 GetOsdState`、`7 GetDiag`、`8 ExportDiag`、`9 GetAlgo`；未知命令返回 `status=1`；
 - 只读：服务端只调用三个查询方法，没有写入/Apply 命令；
 - 生命周期：实例构造/Run 启动，Stop/析构关闭；`channelQuery` 对 `FILE_NOT_FOUND/PIPE_BUSY` 短暂重试；
 - `controlChannel` 测试：active revision 匹配、health/osd 可读、未知命令被拒、Stop 后查询失败。
 - 诊断导出：`GetDiag` 计数 ≥1；JSON 文件存在且含 `segments`；CSV 含 `start_ms` 表头；文件在测试后删除。
+- 算法视图：`GetAlgo` 返回 phase/vec/residual/conf/cut，通道测试要求 phase 有效且 ROI 冻结位仍为 0。
 - `ExportDiag` 默认写到 `%LOCALAPPDATA%\PolarisFlow\diag-channel-<tick>.{json,csv}`，可用 `POLARISFLOW_DIAG_DIR` 覆盖（测试用 `.`）；响应返回实际路径。
 - **写事务（v2）**：同一连接内可连续发送 `BeginPreview/Apply/Cancel`；
   - `BeginPreview` 携带 `expectedRevision` 与 enabled/mode/radius/gpu，复用 `IFrcControl` 校验；
@@ -83,5 +84,6 @@ CTest 现有 10 项（新增 `panel-selftest`）。
 - radius 下拉 + Apply radius：走 v2 通道 BeginPreview/Apply，失败显示 validation/apply 原因；
 - Export preset / Import preset：固定路径 `%LOCALAPPDATA%\PolarisFlow\panel-preset.bin`，导入失败不改变现有保存配置；
 - Export diag JSON / Export diag CSV：通过通道生成诊断文件；状态区显示分段/记录数与导出路径；
+- `algo:` 行显示 phase、平均矢量、残差、置信度、cut；ROI 冻结固定显示 `roi=-`（算法未实现）。
 - 选中实例后若通道不可用会显示提示；断开时服务端自动撤销未提交预览；
 - `pf-panel --window-selftest` 验证窗口与 7 个控件创建、Refresh 不崩溃；CTest 现为 11 项。

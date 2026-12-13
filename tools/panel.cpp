@@ -164,6 +164,17 @@ void refreshStatus() {
     }
     pfvr::ChannelResponse diagnostics{};
     session.diagnostics(diagnostics);
+    pfvr::ChannelResponse algo{};
+    session.query(pfvr::channelGetAlgo, algo);
+    wchar_t vec[64] = L"vec=-";
+    wchar_t residual[32] = L"resid=-";
+    wchar_t confidence[32] = L"conf=-";
+    if ((algo.algo.valid & 2) != 0)
+        swprintf_s(vec, L"vec=%.2f,%.2f", algo.algo.meanX, algo.algo.meanY);
+    if ((algo.algo.valid & 4) != 0)
+        swprintf_s(residual, L"resid=%.2f", algo.algo.residual);
+    if ((algo.algo.valid & 8) != 0)
+        swprintf_s(confidence, L"conf=%.2f", algo.algo.confidence);
     SendMessageW(panel->radius, CB_SETCURSEL, active.active.config.radius - 1, 0);
     wchar_t text[640]{};
     swprintf_s(text,
@@ -171,11 +182,13 @@ void refreshStatus() {
                L"enabled %u   radius %u   gpu %u\r\n"
                L"health: fallback=%u failures=%u\r\n"
                L"osd: enabled=%u visible=%u hotkey=%ls\r\n"
-               L"diag: segments=%u records=%u",
+               L"diag: segments=%u records=%u\r\n"
+               L"algo: phase=%.2f %ls %ls %ls cut=%u roi=-",
                active.active.revision, active.active.source, active.active.config.enabled,
                active.active.config.radius, active.active.config.gpu, health.health.fallbackActive,
                health.health.synthesisFailures, osd.osd.enabled, osd.osd.visible, osd.osd.hotkey,
-               diagnostics.segments, diagnostics.records);
+               diagnostics.segments, diagnostics.records, algo.algo.phase, vec, residual,
+               confidence, algo.algo.cut);
     setStatus(text);
 }
 
