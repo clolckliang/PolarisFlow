@@ -58,6 +58,18 @@ bool mvuLocal() {
 #endif
 }
 
+bool mvuPredMax() {
+#ifdef _MSC_VER
+    char buffer[16]{};
+    size_t required = 0;
+    return getenv_s(&required, buffer, sizeof(buffer), "POLARISFLOW_FRC_MVU_PREDMAX") == 0 &&
+           required && std::atoi(buffer) != 0;
+#else
+    const char *env = std::getenv("POLARISFLOW_FRC_MVU_PREDMAX");
+    return env && std::atoi(env) != 0;
+#endif
+}
+
 int median3(int a, int b, int c) {
     return std::max(std::min(a, b), std::min(std::max(a, b), c));
 }
@@ -81,6 +93,7 @@ Field direction(Size s, View a, View b, Search grid) {
             const bool mvu = mvuSearch();
             int lambda = mvu ? mvuLambda() / (pel * pel) : 0;
             int px = 0, py = 0;
+            int predictorSad = -1;
             int cxs[3]{}, cys[3]{};
             bool candidateKnown[3]{};
             if (mvu) {
@@ -97,6 +110,7 @@ Field direction(Size s, View a, View b, Search grid) {
                     lambda = 0;
                 } else {
                     int xs[3]{}, ys[3]{};
+                    int cSad[3]{};
                     auto addNeighbour = [&](int nx, int ny, int slot) {
                         if (nx < 0 || ny < 0 || nx >= cols || ny >= rows)
                             return;
@@ -107,6 +121,7 @@ Field direction(Size s, View a, View b, Search grid) {
                         ys[slot] = neighbour.y;
                         cxs[slot] = neighbour.x;
                         cys[slot] = neighbour.y;
+                        cSad[slot] = neighbour.sad;
                         candidateKnown[slot] = true;
                     };
                     addNeighbour(bx - 1, by, 0);
@@ -114,6 +129,13 @@ Field direction(Size s, View a, View b, Search grid) {
                     addNeighbour(bx + 1, by - 1, 2);
                     px = median3(xs[0], xs[1], xs[2]);
                     py = median3(ys[0], ys[1], ys[2]);
+                    if (mvuPredMax()) {
+                        int worst = 0;
+                        for (int i = 0; i < 3; ++i)
+                            if (candidateKnown[i])
+                                worst = std::max(worst, cSad[i]);
+                        predictorSad = worst;
+                    }
                 }
             }
             Motion best{0, 0, std::numeric_limits<int>::max()};
@@ -160,8 +182,9 @@ Field direction(Size s, View a, View b, Search grid) {
                 // MVUtensils scales lambda down when the predictor already
                 // matches badly, so occlusions and new detail keep their vectors.
                 if (const int lsad = mvuLsad(); lsad > 0) {
+                    const int sadForScale = predictorSad >= 0 ? predictorSad : best.sad;
                     const double scale =
-                        double(lsad) / std::max<double>(lsad + (best.sad >> 1), 1.0);
+                        double(lsad) / std::max<double>(lsad + (sadForScale >> 1), 1.0);
                     lambda = int(double(lambda) * scale * scale);
                 }
             }

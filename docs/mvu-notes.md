@@ -282,3 +282,15 @@ cut 的直方图改成 4 路展开（4 份直方图求和，语义与单份完�
 绝对预算 41.67 ms 全部满足；20% 余量目标（p95 ≤ 33.3 ms）仍未达到，主要剩余成本是合成每相位约 8 ms（warp 提交/fence + project），以及 pair 里的细层搜索。
 
 目前可作为可选实播配置：`POLARISFLOW_FRC_RADIUS=4` + `POLARISFLOW_EXP_HIER=1` + `LIMIT=16` + `SCALES=2`（见 [frc-quickstart](frc-quickstart.md)）。默认仍关闭，RX 590 上需重新实测后再决定是否默认。
+
+### 7.11 predictor_sad 消融（M5）
+
+Codex 方案里 `lsad` 的自适应应使用 `max(邻居 SAD)` 而不是预测器自身 SAD。新增 `POLARISFLOW_FRC_MVU_PREDMAX=1`（默认关，仅 CPU 局部搜索路径），320×180、balanced r6、MVU 局部搜索（λ=1000、lsad=400）：
+
+| 配置 | ts2 30→60 | ts2 24→60 | BBB | bikes |
+| --- | ---: | ---: | ---: | ---: |
+| 基线 | 30.923 | 31.711 | 34.127 | 27.020 |
+| 预测器自身 SAD | 30.949 | 31.727 | 34.159 | 27.051 |
+| max(邻居 SAD) | 30.900 | 31.714 | 34.187 | 27.047 |
+
+BBB +0.028，但 ts2 30 掉到基线以下（−0.023）、bikes −0.004，净负面。保留开关但默认关闭；且该路径只影响 CPU 离线，实播 Vulkan 搜索不读它，除非将来把一致性代价搬进 shader。
