@@ -26,7 +26,13 @@ using namespace polaris;
 // most transform filters use, and PotPlayer appears to expect it.
 constexpr wchar_t pinIn[] = L"In";
 constexpr wchar_t pinOut[] = L"Out";
+#ifdef PF_RENDERER_MODE
+// Stand-in for MPC-VR: report its identity so the player keeps its renderer
+// path (HDR handling, events, fullscreen) working.
+constexpr wchar_t filterName[] = L"MPC Video Renderer";
+#else
 constexpr wchar_t filterName[] = L"PolarisFlow FRC";
+#endif
 std::atomic<long> live{0};
 
 std::wstring widen(const char *text) {
@@ -502,11 +508,15 @@ class Filter final : public IBaseFilter {
             delete this;
         return left;
     }
-    HRESULT STDMETHODCALLTYPE GetClassID(CLSID *cls) override {
-        if (!cls)
-            return E_POINTER;
-        *cls = pfvr::frcId;
-        return S_OK;
+        HRESULT STDMETHODCALLTYPE GetClassID(CLSID *cls) override {
+            if (!cls)
+                return E_POINTER;
+#ifdef PF_RENDERER_MODE
+            *cls = pfvr::stockId;
+#else
+            *cls = pfvr::frcId;
+#endif
+            return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Stop() override;
     HRESULT STDMETHODCALLTYPE Pause() override;
@@ -1399,6 +1409,19 @@ HRESULT Filter::ensureInner() {
     }
     innerModule_ = module;
     noteEvent(L"renderer: MPC Video Renderer created");
+    // MPC-VR may be created after the player handed us the graph clock; without
+    // it the renderer presents every sample immediately (fast playback).
+    if (clock_) {
+        IMediaFilter *media = nullptr;
+        if (SUCCEEDED(inner_->QueryInterface(IID_IMediaFilter,
+                                             reinterpret_cast<void **>(&media))) &&
+            media) {
+            media->SetSyncSource(clock_);
+            media->Release();
+        }
+    }
+    if (state_ != State_Stopped)
+        forwardState(state_);
     return S_OK;
 }
 
