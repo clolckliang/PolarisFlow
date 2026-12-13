@@ -129,8 +129,19 @@ try {
 
     if ($Filter -and (Test-Path (Join-Path $repo 'build-frc\CMakeCache.txt'))) {
         Write-Host "`n== CTest: DirectShow 插帧滤镜 =="
-        & $ctest --test-dir build-frc -C Release --output-on-failure
-        if ($LASTEXITCODE -ne 0) { $failed = $true }
+        # The filter tests describe the default (passthrough) state; keep the
+        # playback switch out of their environment.
+        $savedFrc = $env:POLARISFLOW_FRC
+        $savedGpu = $env:POLARISFLOW_FRC_GPU
+        try {
+            Remove-Item Env:POLARISFLOW_FRC -ErrorAction SilentlyContinue
+            Remove-Item Env:POLARISFLOW_FRC_GPU -ErrorAction SilentlyContinue
+            & $ctest --test-dir build-frc -C Release --output-on-failure
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+        } finally {
+            if ($savedFrc) { $env:POLARISFLOW_FRC = $savedFrc }
+            if ($savedGpu) { $env:POLARISFLOW_FRC_GPU = $savedGpu }
+        }
     }
 
     # --- CPU / Vulkan 逐字节对照 ------------------------------------------

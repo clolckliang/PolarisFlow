@@ -246,6 +246,9 @@ void dllSurface(const char *path) {
 } // namespace
 
 int main(int argc, char **argv) {
+    // These checks describe the default state; do not inherit the user's switch.
+    _putenv_s("POLARISFLOW_FRC", "");
+    _putenv_s("POLARISFLOW_FRC_GPU", "0");
     cadence24to60();
     cadenceFractional();
     cadence30to60();
